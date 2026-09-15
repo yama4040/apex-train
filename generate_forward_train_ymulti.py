@@ -229,12 +229,14 @@ def main(argv=None):
         set(CFG.F_COAST_SPEEDS_TRAIN) | set(CFG.F_COAST_SPEEDS_TEST))
 
     jobs = [(v, b, c, pos_b, pos_c, pos_a)
-            for v in speeds for b in CFG.F_DWELL_B for c in CFG.F_DWELL_C]
+            for v in speeds for b, c in CFG.F_DWELL_PAIRS]
     os.makedirs(OUT_DIR, exist_ok=True)
     print(f"=== 先行列車パターン（惰行ポイント方式・停車2駅）の生成 ===")
     print(f"  出発 {CFG.STATION_NAMES_JA[CFG.STATION_INDICES[0]]} {pos_a} km")
-    print(f"  停車 {CFG.STATION_NAMES_JA[CFG.STATION_INDICES[1]]} {pos_b} km（{CFG.F_DWELL_B} 秒）")
-    print(f"  停車 {CFG.STATION_NAMES_JA[CFG.STATION_INDICES[2]]} {pos_c} km（{CFG.F_DWELL_C} 秒）")
+    print(f"  停車 {CFG.STATION_NAMES_JA[CFG.STATION_INDICES[1]]} {pos_b} km / "
+          f"{CFG.STATION_NAMES_JA[CFG.STATION_INDICES[2]]} {pos_c} km")
+    print(f"  停車時間の組合せ（白兎, 蚕桑）[秒]: {CFG.F_DWELL_PAIRS}")
+    print(f"    300/420秒は指令交信の異常（急病人5分・ドア点検7分・非常停止ボタン5分）に対応する")
     print(f"  惰行ポイント {speeds[0]}〜{speeds[-1]} km/h / 全 {len(jobs)} 種 / 並列 {a.jobs}")
 
     results = []
@@ -268,7 +270,7 @@ def main(argv=None):
     for r in sorted(results, key=lambda x: x["path"])[:0] or []:
         pass
     for v in (65, 50):
-        for c in CFG.F_DWELL_C:
+        for c in sorted({c for b, c in CFG.F_DWELL_PAIRS if b == 30}):
             key = CFG.f_train_csv(v, 30, c)
             m = [r for r in results if r["path"].replace("\\", "/") == key]
             if m:

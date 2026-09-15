@@ -201,7 +201,7 @@ def dwell_action(env, kind):
     e = env.dwell_elapsed + CFG.DWELL_TIME_STEP
     if kind == "on_time":                 # 標準停車で発車
         return ACC if e >= CFG.STD_DWELL else BRK
-    if kind == "wait_for_forward":        # 先行がクリアするまで待って発車（塞ぎ時の正例）
+    if kind == "wait_for_forward":        # 先行がクリアするまで待って発車（塞ぎ・指令時の正例）
         raw = getattr(env, "last_raw_state", None)
         clear = raw["forward_clear_remaining_time"] if raw else 0.0
         reach = raw["time_to_stop_limit"] if raw else 0.0
@@ -224,15 +224,29 @@ DWELL_KINDS = ["on_time", "wait_for_forward", "hold_60", "hold_120", "hold_200"]
 # シナリオ
 # =============================================================================
 def build_scenarios():
-    """(名前, reset引数) のリスト。先行の塞ぎ・自列車遅延を網羅する。"""
+    """(名前, reset引数) のリスト。先行の塞ぎ・自列車遅延・指令交信を網羅する。"""
     sc = [("solo", {}),
           ("solo_delay20", {"delay": 20.0}),
           ("solo_delay60", {"delay": 60.0})]
     for hw in (120.0, 90.0, 60.0):
         for coast in (65, 50):
-            for b, c in ((30, 30), (30, 120), (30, 180), (60, 60), (45, 120)):
+            for b, c in ((30, 30), (30, 120), (30, 180), (60, 60), (45, 30)):
                 sc.append((f"hw{int(hw)}_v{coast}_b{b}_c{c}",
                            {"f_train_csv": CFG.f_train_csv(coast, b, c), "headway": hw}))
+
+    # ---- 指令交信のシナリオ ----
+    # 当該駅＝蚕桑（station=2）… 自列車は白兎に留まるのが正解
+    # 当該駅＝白兎（station=1）… 自列車は羽前成田に留まるのが正解（起点駅の停車フェーズから開始）
+    for dtype in ("sick", "accident", "door", "emergency", "adjust"):
+        for station in (2, 1):
+            for hw in (120.0, 90.0):
+                kw = {"f_train_csv": CFG.f_train_csv_for_dispatch(65, dtype, station),
+                      "headway": hw,
+                      "dispatch": {"type": dtype, "station": station}}
+                if station == 1:
+                    # 当該駅が白兎なら羽前成田に留まる判断が要るので起点駅から停車で始める
+                    kw["start_dwell"] = True
+                sc.append((f"disp_{dtype}_st{station}_hw{int(hw)}", kw))
     return sc
 
 
@@ -284,7 +298,19 @@ def subsample(rows, keep_running, rng):
     if dwell_rows:
         keep = min(DWELL_KEEP_MAX, max(DWELL_KEEP_MIN, len(dwell_rows) // DWELL_KEEP_DIV))
         step = max(1, int(len(dwell_rows) / keep))
-        out.extend(dwell_rows[::step])
+        picked = list(dwell_rows[::step])
+        # 【必須】「発車」の行を必ず残す。
+        # 停車中の発車は1エピソードに1ステップしかないため、等間隔の間引きではほぼ確実に落ちる
+        # （実測: 停車中1803行のうち発車は10行、指令交信ありに至っては0行だった）。
+        # 発車こそが評価させたい判断そのものなので、その直前の待機の行とセットで必ず加える。
+        for i, r in enumerate(dwell_rows):
+            if r["current_notch"] == "力行（加速）中":
+                if r not in picked:
+                    picked.append(r)
+                if i > 0 and dwell_rows[i - 1] not in picked:
+                    picked.append(dwell_rows[i - 1])
+        picked.sort(key=lambda r: float(r["time"]))
+        out.extend(picked)
     return out
 
 
@@ -316,7 +342,7 @@ def main(argv=None):
     jobs = []
     solo = [s for s in scenarios if s[0].startswith("solo")]
     blocked = [s for s in scenarios if not s[0].startswith("solo")]
-    rep = blocked[::3]        # 負例用の代表シナリオ
+    rep_sc = blocked[::3]     # 負例用の代表シナリオ
 
     for name, (fn, _d) in RUNNING_POLICIES.items():
         prm = {}
@@ -324,7 +350,7 @@ def main(argv=None):
             prm = {"coast_shift": -0.15}
         elif name == "coast_late":
             prm = {"coast_shift": +0.10}
-        target = scenarios if name in ("std", "anti_mid_stop") else (solo + rep)
+        target = scenarios if name in ("std", "anti_mid_stop") else (solo + rep_sc)
         for sname, kw in target:
             # 停車中の方策: 正例走行には塞ぎに応じた待機、負例には定時発車を割り当てる
             kinds = (["on_time", "wait_for_forward"] if name in ("std", "anti_mid_stop")
@@ -332,8 +358,9 @@ def main(argv=None):
             for kind in kinds:
                 jobs.append((name, fn, prm, kind, sname, kw))
 
-    # 停車判断そのものを評価させるための追加ジョブ（標準走行 × 各待機パターン）
-    for sname, kw in scenarios:
+    # 停車判断そのものを評価させるための追加ジョブ（標準走行 × 各待機パターン）。
+    # シナリオを1つおきに間引く（指令交信のシナリオは停車が最大420秒＝420行になり重いため）。
+    for sname, kw in scenarios[::2]:
         for kind in ("hold_60", "hold_120", "hold_200"):
             jobs.append(("std", RUNNING_POLICIES["std"][0], {}, kind, sname, kw))
 

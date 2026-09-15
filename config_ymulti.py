@@ -38,10 +38,12 @@ RUNNING_TIMES_CSV = [180.0, 180.0]
 STD_DWELL = 30.0        # 標準停車時間[秒]。これで発車できるのが定時。
 DWELL_MIN = 30.0        # 最低停車時間[秒]。乗降のためこれ未満では発車できない（行動を禁止する）
 # 最大停車時間[秒]。到達したら強制発車し、エピソードの無限延長を構造的に防ぐ。
-# 必要量は「先行が蚕桑を発車する時刻 − 白兎発車から停止限界までの所要（約118秒）」で決まる。
-# 最悪ケース（先行が惰行50km/h・白兎60秒停車・蚕桑180秒停車・出発間隔60秒）で257秒必要なため
-# 300秒とした（240秒では機外停車を避けられない組合せが残る）。
-DWELL_MAX = 300.0
+# 必要量は「先行が当該駅を発車する時刻 − 発車から停止限界までの所要」で決まる。
+#   ・先行の遅延だけの最悪ケース（惰行50km/h・白兎60秒・蚕桑180秒・出発間隔60秒）… 257秒
+#   ・指令交信「車両ドアが閉まらない」（先行7分停車・出発間隔90秒）………………… 362秒
+# 後者を満たせないと、指令に従って駅に留まっても最後は機外停車してしまうため
+# **420秒（＝ドア点検の想定停車時間7分と同じ）**とする。
+DWELL_MAX = 420.0
 # 「標準停車からの超過がこの秒数に達したら最低評価」（ユーザー指定の評価基準）。
 # 停車時間60秒＝標準+30秒 が減点の底。ただし先行が塞いでいる場合はこの減点を適用しない。
 DWELL_PENALTY_FULL_S = 30.0
@@ -64,7 +66,23 @@ CBTC_STOP_LIMIT_KM = 0.050       # CBTC停止限界[km]（先行の最後尾 ←
 CBTC_HEAD_MARGIN_KM = TRAIN_LENGTH_KM + CBTC_STOP_LIMIT_KM   # = 0.070 km
 
 # 衝突（異常接近）判定。停止限界にちょうど止まるのは正解挙動なので、その手前で判定する。
+# 先行の最後尾は「先行の先頭 − 列車長20m」なので、接触は 0.020 km。40m で異常接近とする。
 COLLISION_MARGIN_KM = 0.040
+
+# CBTC停止限界に対する行動制限の安全余裕[km]。
+# 走行中の追突を**構造的に**防ぐため、環境は「そのノッチを1ステップ選んだ後に、
+# なお停止限界の手前で止まれるか」を先読みして、止まれない力行・惰行を forbidden_action で禁止する。
+# 停止距離の推定（moving_stop_distance_m）は現在地点の勾配・曲線を一定とみなす近似で
+# 最大6m程度の誤差があるため、10m の余裕を持たせる。
+CBTC_GUARD_KM = 0.010
+# 【2026-09-14 追加】停止位置のオーバーランを構造的に防ぐための安全余裕[km]。
+# CBTC（追突防止）と同じ1ステップ先読みで、「そのノッチを1ステップ選ぶと停止窓
+# （駅の +STOP_WINDOW_AFTER_KM）の内側に止まれなくなる」力行・惰行を禁止する。
+# 実測で、運転曲線が apex2 水準（0.9回/km）まで整った後も
+# ci=0（先行なし・遅延なし）が **+5.2〜+6.4m のオーバーラン**で落ち続けていた。
+# TASCのような「上書き」ではなく「禁止」なので、全ノッチが同一結果になってQ値が
+# 壊れることはない（制動は常に許可）。
+STATION_GUARD_KM = 0.005
 
 # =============================================================================
 # 停止窓・終了条件
@@ -74,7 +92,7 @@ STOP_WINDOW_AFTER_KM = 0.005     # 駅の先側許容[km]（+5m）
 STOP_SPEED_KMH = 0.5             # 実質停止とみなす速度[km/h]
 # タイムオーバー余裕[秒]。複数駅間では「待機が正解」のシナリオがあるため大きく取る
 # （計画書 §4.5。DWELL_MAX 240秒 + 走行の遅れ分を吸収できる幅）。
-TIME_OVER_MARGIN_S = 360.0
+TIME_OVER_MARGIN_S = 480.0
 
 # =============================================================================
 # 先行列車パターン（generate_forward_train_ymulti.py が生成）
@@ -83,11 +101,19 @@ F_TRAIN_DIR = "input/f_train_ymulti"
 # 惰行ポイント[km/h]。学習は40〜65からランダム、検証は下記2点。
 F_COAST_SPEEDS_TRAIN = list(range(40, 66))
 F_COAST_SPEEDS_TEST = [65, 50]
-# 白兎（＝自列車の中間駅B）での先行の停車時間[秒]
-F_DWELL_B = [30, 45, 60]
-# 蚕桑（＝自列車の終着駅C）での先行の停車時間[秒]。
-# 120/180 は「急病人救護など」で長時間停車するシナリオ（＝自列車は白兎に留まるべき局面）。
-F_DWELL_C = [30, 60, 120, 180]
+# 先行の (白兎の停車時間, 蚕桑の停車時間)[秒] の組合せ。
+# 交差積ではなく明示リストにする。指令交信の異常（5分・7分の長時間停車）は
+# 「当該駅だけが長い」形にしたいので、全組合せを作ると無駄が大きいため。
+F_DWELL_PAIRS = [
+    (30, 30), (30, 60), (30, 120), (30, 180),   # 通常〜遅延
+    (45, 30), (30, 45), (45, 45),               # 運転調整（標準停車＋15秒）
+    (60, 60), (60, 30),
+    (300, 30), (420, 30),                       # 白兎で異常（自列車は羽前成田に留まるべき）
+    (30, 300), (30, 420),                       # 蚕桑で異常（自列車は白兎に留まるべき）
+]
+# 後方互換のための一覧（表示用）
+F_DWELL_B = sorted({b for b, _ in F_DWELL_PAIRS})
+F_DWELL_C = sorted({c for _, c in F_DWELL_PAIRS})
 # 先行列車を走らせ切るための遠方の目標駅位置[km]（荒砥30.605）
 F_TARGET_POSITION = 30.605
 F_TOTAL_SECONDS = 1500
@@ -100,8 +126,155 @@ def f_train_csv(coast_speed, dwell_b, dwell_c):
 
 ALL_F_TRAIN_CSVS = [f_train_csv(v, b, c)
                     for v in F_COAST_SPEEDS_TRAIN
-                    for b in F_DWELL_B
-                    for c in F_DWELL_C]
+                    for b, c in F_DWELL_PAIRS]
+
+# =============================================================================
+# 指令交信（LLM・NNへの追加入力）
+# =============================================================================
+# 運転指令から自列車へ伝えられる情報。**先行列車が次駅で長時間停車することを
+# 事前に知らせる唯一の因果的な経路**であり、発車判断の主要な判断材料になる。
+#
+#   forward_dwell         … その指令が示す「先行の当該駅での停車時間」[秒]。
+#                            forward_clear_remaining_time の想定停車時間に反映する。
+#   clear_bonus           … 先行クリア残時間への上乗せ[秒]（運転調整で乗降が延びるぶん）。
+#   terminate_after_dwell … 自列車が駅に停車してからこの秒数でテストケースを終了する
+#                            （人身事故＝運転見合わせ）。None なら終了しない。
+#   hold_recommended      … 「当該駅の手前の駅に留まるのが望ましい」指令かどうか（説明用）。
+DISPATCH_TYPES = {
+    "none": {
+        "label": "指令なし", "template": "指令なし",
+        "forward_dwell": None, "clear_bonus": 0.0,
+        "terminate_after_dwell": None, "hold_recommended": False,
+        "note": "通常運転。",
+    },
+    "sick": {
+        "label": "車内急病人", "template": "{station}で車内急病人発生",
+        "forward_dwell": 300.0, "clear_bonus": 0.0,
+        "terminate_after_dwell": None, "hold_recommended": True,
+        "note": "救護のため先行は当該駅に約5分停車する。当該駅の手前の駅に留まるのが望ましい。",
+    },
+    "accident": {
+        "label": "人身事故", "template": "{station}で人身事故発生",
+        "forward_dwell": 420.0, "clear_bonus": 0.0,
+        "terminate_after_dwell": 120.0, "hold_recommended": True,
+        "note": "運転見合わせ。自列車は当該駅の手前の駅に留まり、停車から2分で運転打ち切りとなる。",
+    },
+    "door": {
+        "label": "ドア点検", "template": "{station}で車両ドアが閉まらない",
+        "forward_dwell": 420.0, "clear_bonus": 0.0,
+        "terminate_after_dwell": None, "hold_recommended": True,
+        "note": "点検のため先行は当該駅に約7分停車する。当該駅の手前の駅に留まるのが望ましい。",
+    },
+    "emergency": {
+        "label": "非常停止ボタン", "template": "{station}で非常停止ボタン動作",
+        "forward_dwell": 300.0, "clear_bonus": 0.0,
+        "terminate_after_dwell": None, "hold_recommended": True,
+        "note": "確認のため先行は当該駅に約5分停車する。当該駅の手前の駅に留まるのが望ましい。",
+    },
+    "adjust": {
+        "label": "運転調整", "template": "{station}で運転調整",
+        "forward_dwell": None, "clear_bonus": 15.0,
+        "terminate_after_dwell": None, "hold_recommended": False,
+        "note": "車いすのお客様のご案内などで乗降に時間がかかる。先行クリア残時間を15秒上乗せする。",
+    },
+}
+# one-hot の並び（NNの入力・マニフェストで固定する）
+DISPATCH_ORDER = ["none", "sick", "accident", "door", "emergency", "adjust"]
+DISPATCH_DIM = len(DISPATCH_ORDER)
+DISPATCH_INDEX = {k: i for i, k in enumerate(DISPATCH_ORDER)}
+# 先行が長時間停車する（＝手前の駅に留まるべき）指令
+DISPATCH_HOLD_TYPES = [k for k, v in DISPATCH_TYPES.items() if v["hold_recommended"]]
+
+
+def dispatch_text(dtype, station_index):
+    """指令交信の本文。station_index は STATION_INDICES 上の位置（0=羽前成田/1=白兎/2=蚕桑）。"""
+    d = DISPATCH_TYPES.get(dtype or "none", DISPATCH_TYPES["none"])
+    if (dtype or "none") == "none":
+        return d["template"]
+    name = STATION_NAMES_JA.get(STATION_INDICES[station_index], "次駅") if \
+        station_index is not None and 0 <= station_index < len(STATION_INDICES) else "次駅"
+    return d["template"].format(station=name)
+
+
+def f_train_csv_for_dispatch(coast_speed, dtype, station_index):
+    """指令交信の内容と整合する先行列車CSVを返す。
+
+    指令が示す長時間停車を**先行列車の実軌道にも反映**しないと、
+    「指令では5分停車と言っているのに先行は30秒で発車する」という矛盾したデータになる。
+    """
+    d = DISPATCH_TYPES.get(dtype or "none", DISPATCH_TYPES["none"])
+    b, c = 30, 30
+    if (dtype or "none") == "adjust":
+        if station_index == 1:
+            b = 45
+        elif station_index == 2:
+            c = 45
+    elif d["forward_dwell"]:
+        if station_index == 1:
+            b = int(d["forward_dwell"])
+        elif station_index == 2:
+            c = int(d["forward_dwell"])
+    return f_train_csv(coast_speed, b, c)
+
+# 標準運転曲線 v_std をどれだけ上回ってよいか[km/h]。
+# 遅延回復モードでも、これを超える加速は減点する。
+# 【根拠】白兎→蚕桑は標準運転時間130秒に対し最短118.8秒（余裕9%）しかないため、
+# 少しでも遅れると required_speed が制限70km/hに張り付き、区間の96%が delay_recovery になる。
+# そこで「遅延回復＝力行が正解」を無条件にすると、標準運転曲線より15km/h以上速く走り、
+# 駅手前で強い制動をかけたあと100m手前から低速で這う運転になる（DQN実測）。
+# 標準運転曲線は既に定時到着に必要な速度なので、それを大きく超えても到着はほとんど早まらない。
+V_STD_OVER_TOL = 10.0
+# 標準運転曲線 v_std をどれだけ下回ったら「減速しすぎ」とみなすか[km/h]。
+# 【根拠】DQN実測で、駅の47m手前を v_std 29.2 に対し 10.9 km/h で惰行する行に
+# 旧プロンプトは 0.9 を付けていた（delta_stop だけで判定し、遅すぎることを見ていなかった）。
+# この状態は駅手前で40秒近く這うことになり、ノコギリ運転の温床になる。
+V_STD_UNDER_TOL = 15.0
+# ただし停止直前（この距離以内）は低速が正常なので判定しない[m]
+FINAL_APPROACH_M = 20.0
+
+# --- 制御周期（time_step）の段階化（2026-09-12 追加・設計メモ §10.15）---
+# 従来は「駅手前100m以内は一律0.1秒」だったが、複数駅間では駅接近が2回になり
+# **全訪問の6割が0.1秒刻み**になっていた（実測 cycle23700 で 13,109/21,996 行）。
+# 0.1秒刻みでは
+#   ・1決定あたりの報酬が ×(dt/base_dt)=0.1 に縮む（実測 |step_reward| 0.2477 → 0.0245）
+#   ・ノッチを5秒保持するのに50回連続で同じ行動を選ぶ必要がある
+#     （実測: 駅手前100mでノッチ保持が5秒以上の割合は **0%**、平均1.1秒）
+# ため、ノコギリ運転から抜け出せない。単一区間の apex2 は駅接近が1回・かつ終端だったので
+# 巡航を32本のノッチで走り切れていた（保持5秒以上が91%）。
+# 0.1秒の分解能が本当に要るのは停止直前だけなので、中間段を入れて意思決定回数を減らす。
+# 【実測でのスイープ】標準運転曲線の方策で1エピソード走らせたときの
+# （総ステップ / 駅手前100m内のステップ / 停止位置誤差の平均・最大）
+#   旧 100m以内すべて0.1秒 … 655 / 349 / 0.09m / 0.17m
+#   20m・15km/h            … 491 / 185 / 1.72m / 2.24m   ← 回数は減るが精度が落ちる
+#   **20m・25km/h（採用）**  … 536 / 230 / 0.60m / 1.20m
+#   40m・30km/h            … 612 / 306 / 0.60m / 1.20m   ← 精度は同じで回数が減らない
+# 停止窓は −10m/+5m なので 1.2m は十分内側。DQNの実際の停止誤差（+5〜6m）は
+# 方策側の問題であって制御周期の分解能ではない。
+# 【2026-09-13 改訂】速度条件（FINAL_APPROACH_SPEED）は**撤去**した。
+# 「駅まで100〜20m かつ 25km/h超」で0.5秒にしていたが、DQNは100m地点を中央値23.6km/hで
+# 通過しており（標準運転曲線なら45km/h前後）、条件を満たす行が**全体の0.9%**しか無く
+# 実際に0.5秒刻みになったのは走行行の**1.2%**だった（実測 run 20260912225010 cycle13400）。
+# 「まともに走っている列車」を前提にした条件で、ちんたら運転に陥った列車には発動しない。
+# 距離だけで切れば駅手前100m以内の**91.7%**が0.5秒刻みになる。
+# 低速ほど0.1秒の分解能は不要（10km/hなら0.5秒でも1.4m）なので精度面の理屈も通る。
+# 【最終接近距離のスイープ実測】標準運転曲線の方策・停止位置誤差（白兎/蚕桑）
+#   20m … 0.5秒42step / 0.1秒143step / +2.24m / +1.20m
+#   **40m（採用）** … 0.5秒30 / 0.1秒200 / **+0.01m** / +1.20m
+#   60m … 0.5秒19 / 0.1秒255 / +0.01m / +1.20m
+# DQNの実訪問（run 20260912225010 cycle13400）で0.5秒刻みになる行の割合は
+#   20m → 駅手前100m内の91.7%（全走行行の72.4%）
+#   40m → 87.6%（69.2%）   ← 被覆はほぼ同じで停止精度は 2.24m → 0.01m
+# なので 40m を採る。
+STATION_APPROACH_KM = 0.100     # ここから制御周期を細かくする[km]
+FINAL_APPROACH_KM = 0.040       # ここから最も細かい周期にする[km]（FINAL_APPROACH_M とは独立）
+
+# 【2026-09-13 追加】信号に抑えられて停止している間は停車中と同じ粗い周期にする。
+# 止まったままの状態が0.1秒刻みで大量に生成され、しかも駅手前なので
+# priority_correction が最大50でリプレイを占めていた
+# （実測 run 20260911151610 cycle10200 で**全走行行の25.7%**・5,502行）。
+SIGNAL_HOLD_SPEED = 1.0         # これ未満かつ信号抑止中なら粗い周期にする[km/h]
+APPROACH_STEP_RATIO = 0.5       # 駅手前100m〜20m（かつ15km/h超）の周期倍率
+FINAL_STEP_RATIO = 0.1          # 最終20m以内／低速時の周期倍率（従来と同じ）
 
 # =============================================================================
 # 運転モード
@@ -190,4 +363,13 @@ if __name__ == "__main__":
     print(f"  停車: 標準{STD_DWELL:.0f}s / 最低{DWELL_MIN:.0f}s / 最大{DWELL_MAX:.0f}s")
     print(f"  CBTC: 先行の先頭から {CBTC_HEAD_MARGIN_KM*1000:.0f} m 手前が停止限界"
           f"（列車長{TRAIN_LENGTH_KM*1000:.0f}m + 停止限界{CBTC_STOP_LIMIT_KM*1000:.0f}m）")
-    print(f"  先行パターン数: {len(ALL_F_TRAIN_CSVS)} 種")
+    print(f"  先行パターン数: {len(ALL_F_TRAIN_CSVS)} 種"
+          f"（惰行{len(F_COAST_SPEEDS_TRAIN)}種 × 停車組合せ{len(F_DWELL_PAIRS)}種）")
+    print(f"  CBTC行動制限の安全余裕: {CBTC_GUARD_KM*1000:.0f} m")
+    print("\n  指令交信")
+    for k in DISPATCH_ORDER:
+        d = DISPATCH_TYPES[k]
+        fd = f"先行{d['forward_dwell']:.0f}秒停車" if d["forward_dwell"] else "—"
+        tm = f"停車{d['terminate_after_dwell']:.0f}秒で終了" if d["terminate_after_dwell"] else "—"
+        cb = f"+{d['clear_bonus']:.0f}秒" if d["clear_bonus"] else "—"
+        print(f"    {k:<10} {dispatch_text(k, 2):<22} {fd:<14} クリア上乗せ {cb:<6} {tm}")

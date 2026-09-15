@@ -74,6 +74,9 @@ RAW_COLS = [
     "forward_dwell_elapsed", "forward_departed_next",
     # --- 後続列車（枠のみ・本フェーズでは常に「後続列車なし」） ---
     "backward_info",
+    # --- 指令交信（運転指令からの情報。先行の長時間停車を事前に知る唯一の因果的経路） ---
+    "dispatch_info", "dispatch_type", "dispatch_station_ahead",
+    "dispatch_elapsed", "dispatch_expected_dwell",
     # --- LLMの出力 ---
     "mode", "reward", "reason",
 ]
@@ -202,6 +205,10 @@ STATE_FEATURE_COLS = [
     "forward_train_delay", "forward_departed_flag", "standard_headway",
     # 後続列車（枠のみ・既定は後続なし）
     "b_exist", "b_distance", "b_speed", "b_relative_speed",
+    # 指令交信
+    "dispatch_active", "dispatch_station_ahead", "dispatch_is_next_station",
+    "dispatch_is_beyond_next", "dispatch_elapsed", "dispatch_expected_dwell",
+    "dispatch_hold_recommended", "dispatch_terminates",
     # ノコギリ検出
     "hunting_score",
     # フェーズのone-hot
@@ -211,6 +218,9 @@ STATE_FEATURE_COLS = [
     "phase_制限速度区間に接近中（500m以内に制限区間在り）",
     "phase_次駅への減速フェーズ（駅手前400m以内）",
     "phase_駅停車完了（速度0km/h）",
+    # 指令交信の種別one-hot（config_ymulti.DISPATCH_ORDER の並び）
+    "dispatch_none", "dispatch_sick", "dispatch_accident",
+    "dispatch_door", "dispatch_emergency", "dispatch_adjust",
     # ノッチのone-hot
     "current_notch_惰行中",
     "current_notch_力行（加速）中",
@@ -254,6 +264,13 @@ def engineer_features(raw):
     ng_flag, ng_dist, ng_val = extract_gradient_info(_s(raw, "next_gradient_info"))
     f_exist, f_dist, f_speed = extract_forward_info(_s(raw, "forward_info"))
     b_exist, b_dist, b_speed = extract_backward_info(_s(raw, "backward_info"))
+
+    # 指令交信（種別は文字列。未設定・不明は "none" として扱う）
+    dtype = _s(raw, "dispatch_type") or "none"
+    if dtype not in CFG.DISPATCH_TYPES:
+        dtype = "none"
+    dinfo = CFG.DISPATCH_TYPES[dtype]
+    ahead = _f(raw, "dispatch_station_ahead", -1.0)
 
     dwell_elapsed = _f(raw, "dwell_elapsed")
     is_dwelling = 1.0 if _f(raw, "is_dwelling") >= 0.5 else 0.0
@@ -332,6 +349,17 @@ def engineer_features(raw):
         "b_speed": b_speed,
         "b_relative_speed": b_speed - speed,
 
+        "dispatch_active": 0.0 if dtype == "none" else 1.0,
+        "dispatch_station_ahead": ahead,
+        # 当該駅が自列車の**次駅**か。発車判断の中核（次駅でないなら進んでよい）
+        "dispatch_is_next_station": 1.0 if (dtype != "none" and ahead == 1.0) else 0.0,
+        # 当該駅が2駅以上先か。例: 蚕桑の指令を羽前成田で受けた場合は白兎まで進んでよい
+        "dispatch_is_beyond_next": 1.0 if (dtype != "none" and ahead >= 2.0) else 0.0,
+        "dispatch_elapsed": min(_f(raw, "dispatch_elapsed"), 600.0),
+        "dispatch_expected_dwell": _f(raw, "dispatch_expected_dwell"),
+        "dispatch_hold_recommended": 1.0 if dinfo.get("hold_recommended") else 0.0,
+        "dispatch_terminates": 1.0 if dinfo.get("terminate_after_dwell") else 0.0,
+
         "hunting_score": hunting_score,
 
         "phase_駅停車中（発車判断）": 1.0 if phase == "駅停車中（発車判断）" else 0.0,
@@ -340,6 +368,13 @@ def engineer_features(raw):
         "phase_制限速度区間に接近中（500m以内に制限区間在り）": 1.0 if phase == "制限速度区間に接近中（500m以内に制限区間在り）" else 0.0,
         "phase_次駅への減速フェーズ（駅手前400m以内）": 1.0 if phase == "次駅への減速フェーズ（駅手前400m以内）" else 0.0,
         "phase_駅停車完了（速度0km/h）": 1.0 if phase == "駅停車完了（速度0km/h）" else 0.0,
+
+        "dispatch_none": 1.0 if dtype == "none" else 0.0,
+        "dispatch_sick": 1.0 if dtype == "sick" else 0.0,
+        "dispatch_accident": 1.0 if dtype == "accident" else 0.0,
+        "dispatch_door": 1.0 if dtype == "door" else 0.0,
+        "dispatch_emergency": 1.0 if dtype == "emergency" else 0.0,
+        "dispatch_adjust": 1.0 if dtype == "adjust" else 0.0,
 
         "current_notch_惰行中": is_coast,
         "current_notch_力行（加速）中": is_accel,
@@ -371,6 +406,15 @@ def build_state_matrix(df):
 # 遅延回復の判定閾値[km/h]（既存 direct_reward_predictor2 と同じ考え方）
 DELAY_RECOVERY_PIN_TOL = 0.5
 CBTC_MARGIN_FOR_RECOVERY = 5.0
+# 【2026-09-11 追加・設計メモ §10.14】遅延回復モードの発火条件を実遅延ベースに変える。
+# 旧条件 `speed_limit − required_speed ≦ 0.5`（＝required_speedが制限速度に飽和）は、
+# required_speed が「残り時間で残り距離を走り切る巡航速度」であるため
+# **駅に近づくと remaining_time が小さくなって構造的に必ず飽和する**。
+# 実測（run 20260911151610 cycle9900・先行も遅延も無いケース）で
+#   区間0: 481行中260行が delay_recovery（駅手前296mから発火・平均残距離52m）
+#   区間1: 173行中169行が delay_recovery（delay=0.0 の発車直後から発火）
+# となり、「力行の継続を高く評価」が駅の直前まで効いて**蚕桑を54km/hで通過**していた。
+DELAY_RECOVERY_MIN_DELAY = 10.0   # 実遅延がこれ以上のときだけ遅延回復とみなす[秒]
 # 駅間停車防止の判定: 機外停車回避の加速上限が定時必要速度より明確に低い＝先行が塞いでいる
 ANTI_MID_STOP_TOL = 1.0
 
@@ -388,11 +432,24 @@ def decide_mode(raw):
     if _f(raw, "is_dwelling") >= 0.5:
         return "hold_at_station"
 
+    # 駅に停止した瞬間（停車完了フェーズ）は停止位置精度だけを見る局面であり、
+    # 先行列車や遅延の状況でモードを振り分ける意味がない。normal に固定する。
+    # （放置すると停止中で signal_speed が下がっている行が anti_mid_stop になり、
+    #   モードone-hotが学習を濁らせる）
+    if _s(raw, "phase") == "駅停車完了（速度0km/h）":
+        return "normal"
+
     required = _f(raw, "required_speed")
     target_ns = _f(raw, "target_speed_no_stop", required)
     clear_remaining = _f(raw, "forward_clear_remaining_time")
     limit = _f(raw, "speed_limit")
     signal = _f(raw, "signal_speed")
+
+    # 指令交信で「次駅に先行が長時間停車する」と分かっている場合も駅間停車防止
+    dtype = _s(raw, "dispatch_type") or "none"
+    if (dtype in CFG.DISPATCH_TYPES and CFG.DISPATCH_TYPES[dtype]["hold_recommended"]
+            and _f(raw, "dispatch_station_ahead", -1.0) == 1.0):
+        return "anti_mid_stop"
 
     # 駅間停車防止: 先行が塞いでいて、機外停車を避けるには定時より遅く走る必要がある
     if clear_remaining > 0.0 and target_ns < required - ANTI_MID_STOP_TOL:
@@ -402,10 +459,18 @@ def decide_mode(raw):
     if f_exist >= 0.5 and limit > 0.0 and signal < limit - 10.0:
         return "anti_mid_stop"
 
-    # 遅延回復: 定時到達に制限速度びたづきの走行が必要で、かつ先行に抑えられていない
-    pinned = (limit > 0.0 and limit - required <= DELAY_RECOVERY_PIN_TOL)
-    cbtc_free = (signal >= limit - CBTC_MARGIN_FOR_RECOVERY)
-    if pinned and cbtc_free:
+    # 遅延回復: 実際に遅れていて、まだ標準運転曲線を上回っておらず、先行にも抑えられていない
+    #
+    # ① **次駅への減速フェーズでは遅延回復にしない**。減速局面に「定時のために飛ばす」余地は
+    #    無く、ここで力行を高評価にすると駅を通過する。停止位置の規則（delta_stop）だけで評価する。
+    # ② 判定は required_speed の飽和ではなく **total_delay（標準ダイヤからの実遅延）** で行う。
+    # ③ 既に v_std を上回っているなら回復の必要が無い（プロンプトの「過剰加速は減点」と揃える）。
+    if _s(raw, "phase").startswith("次駅への減速"):
+        return "normal"
+    late = _f(raw, "total_delay") >= DELAY_RECOVERY_MIN_DELAY
+    below_std = _f(raw, "v_std_deviation") < CFG.V_STD_OVER_TOL
+    cbtc_free = (signal >= limit - CBTC_MARGIN_FOR_RECOVERY) if limit > 0.0 else True
+    if late and below_std and cbtc_free:
         return "delay_recovery"
     return "normal"
 

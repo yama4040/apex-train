@@ -57,9 +57,13 @@ NUMERIC = {
     "time_to_stop_limit",
     "forward_train_delay", "standard_headway",
     "forward_clear_remaining_time", "forward_observed_delay", "forward_dwell_elapsed",
+    "dispatch_station_ahead", "dispatch_elapsed", "dispatch_expected_dwell",
 }
 
 _write_lock = threading.Lock()
+# Ctrl+C で「新しいリクエストを出すのをやめる」ためのフラグ。
+# 実行中の応答は待って書き込ませる（途中で強制終了するとCSVに壊れた行が残りうるため）。
+_stop = threading.Event()
 
 
 # =========================================================================
@@ -73,6 +77,8 @@ def row_to_features(row):
     f["is_dwelling"] = bool(f.get("is_dwelling", 0) >= 0.5)
     f["stations_remaining"] = int(float(row.get("stations_remaining") or 0))
     f["forward_departed_next"] = row.get("forward_departed_next") or None
+    f["dispatch_type"] = row.get("dispatch_type") or "none"
+    f["dispatch_info"] = row.get("dispatch_info") or "指令なし"
     missing = [k for k in PY.FEATURE_KEYS if k not in f]
     if missing:
         raise KeyError(f"CSVに必要な列がありません: {missing}")
@@ -98,7 +104,10 @@ def _call_once(prompt_text):
             {"role": "user", "content": prompt_text},
         ],
         temperature=0.0,
-        timeout=120.0,
+        # 実測でプロンプト約12500文字・1件あたり59秒（1〜2並列）、4並列で平均81秒・最大142秒、
+        # 8並列で平均154秒。120秒だと4並列以上で正常な応答がタイムアウト扱いになり、
+        # 同じ行を投げ直して**かえって遅くなる**ため300秒にする。
+        timeout=300.0,
     )
     return r.choices[0].message.content
 
@@ -200,7 +209,14 @@ def main():
     ap.add_argument("--sample", type=int, default=None,
                     help="全体からN行を等間隔で抽出（試験用。先頭N行だと偏るため）")
     ap.add_argument("--resume", action="store_true", help="既存の出力に無い行だけ処理する")
+    ap.add_argument("--overwrite", action="store_true",
+                    help="既存の出力を破棄して最初からやり直す（安全装置の解除）")
     ap.add_argument("--dry-run", action="store_true", help="APIを呼ばずプロンプトだけ検証する")
+    ap.add_argument("--progress-every", type=int, default=10, metavar="N",
+                    help="進捗行を何件ごとに出すか（既定10。1件あたり約60秒なので10件で約7分間隔）")
+    ap.add_argument("--verbose", action="store_true",
+                    help="1行ごとに評価結果（mode / reward / 理由の冒頭）を出力する。"
+                         "ターミナルで流れを見ながら回したいときに使う")
     a = ap.parse_args()
 
     rows = load_rows(a.in_dir)
@@ -259,6 +275,19 @@ def main():
         return
 
     new_out = not (a.resume and os.path.exists(out_path))
+    if new_out and os.path.exists(out_path) and not a.overwrite:
+        # 【安全装置】--resume なしで起動すると出力ファイルをヘッダだけに初期化する。
+        # 既に評価済みの行がある状態でこれをやると、それまでの結果が消える。
+        # 39時間かかる処理なので、うっかり実行（別の窓で試しに --limit を回す等）の被害が大きい。
+        # 実際に、本番実行中に別プロセスで --limit 3 を走らせて累計を消す事故が起きた。
+        with open(out_path, encoding="utf-8-sig") as f:
+            existing = max(0, sum(1 for _ in f) - 1)
+        if existing > 0:
+            print(f"[中止] '{out_path}' に既に {existing} 行の評価結果があります。\n"
+                  f"  このまま起動するとヘッダだけに初期化され、その {existing} 行が失われます。\n"
+                  f"  続きから処理する場合:  --resume を付けてください\n"
+                  f"  最初からやり直す場合:  --overwrite を付けるか、出力ファイルを手で消してください")
+            return
     if new_out:
         for p in (out_path, fail_path):
             with open(p, "w", newline="", encoding="utf-8-sig") as f:
@@ -266,11 +295,24 @@ def main():
 
     print(f"対象 {len(todo)} 行 / 並列 {a.workers} / モデル {MODEL}")
     t0 = time.time()
-    stat = {"ok": 0, "ng": 0}
+    stat = {"ok": 0, "ng": 0, "mode_mismatch": 0}
     modes = {}
 
     def work(r):
+        if _stop.is_set():
+            return None                      # Ctrl+C 後は新しいリクエストを出さない
         mode, rw, reason, checks, err, _ = evaluate_row(r)
+        # 【重要】モードは状態量から決まる決定的な関数なので、**Python の判定を正とする**。
+        # LLMの mode をそのまま採用すると、
+        #   学習時の one-hot（LLMラベル） ≠ 実行時の one-hot（decide_mode）
+        # となり、報酬NNが別のモード分布で問い合わせられることになる。
+        # 実測でもLLMのモード判定は走行フェーズやノッチ種別に引きずられ、
+        # 同じ数値条件（制限70・required70・現示70）で delay_recovery と normal に割れた（一致率81%）。
+        if not err:
+            decided = rf.decide_mode(r)
+            if mode != decided:
+                stat["mode_mismatch"] += 1
+            mode = decided
         base = [r["_src"]] + [r[c] for c in cols if c not in rf.LLM_OUTPUT_COLS]
         out_row = base + [mode or "", "" if rw is None else rw, reason, checks]
         with _write_lock:
@@ -283,23 +325,59 @@ def main():
                 stat["ok"] += 1
                 modes[mode] = modes.get(mode, 0) + 1
             n = stat["ok"] + stat["ng"]
-            if n % 20 == 0 or n == len(todo):
+            if a.verbose:
+                if err:
+                    print(f"  [{n:>5}/{len(todo)}] ✗ {err[:70]}", flush=True)
+                else:
+                    tag = "停車" if float(r.get("is_dwelling") or 0) >= 0.5 else "走行"
+                    print(f"  [{n:>5}/{len(todo)}] {tag} {mode:<15} reward={rw:.1f}  "
+                          f"{(reason or '')[:44]}", flush=True)
+            if n % max(1, a.progress_every) == 0 or n == len(todo):
                 el = time.time() - t0
                 rate = n / el if el > 0 else 0
                 eta = (len(todo) - n) / rate if rate > 0 else 0
-                print(f"  {n}/{len(todo)}  成功{stat['ok']} 失敗{stat['ng']}  "
-                      f"{rate:.2f} 行/秒  残り約 {eta/60:.1f} 分")
+                done_all = len(done) + n
+                print(f"  ── {n}/{len(todo)} 件（累計 {done_all}/{len(rows)}）"
+                      f" 成功{stat['ok']} 失敗{stat['ng']}"
+                      f" / {rate*3600:.0f} 行/時 / 残り約 {eta/3600:.1f} 時間"
+                      f" / 経過 {el/3600:.1f} 時間", flush=True)
         return err
 
-    with ThreadPoolExecutor(max_workers=a.workers) as ex:
-        list(as_completed([ex.submit(work, r) for r in todo]))
+    interrupted = False
+    ex = ThreadPoolExecutor(max_workers=a.workers)
+    futures = [ex.submit(work, r) for r in todo]
+    try:
+        for _ in as_completed(futures):
+            pass
+    except KeyboardInterrupt:
+        interrupted = True
+        _stop.set()
+        for f in futures:
+            f.cancel()
+        print(f"\n[中断] 新しいリクエストの送信を止めました。"
+              f"実行中の最大 {a.workers} 件の応答だけ待ちます（1〜2分）。"
+              f"書き込み済みの行は失われません。", flush=True)
+    finally:
+        ex.shutdown(wait=True)
 
-    print(f"\n完了: 成功 {stat['ok']} / 失敗 {stat['ng']} / 所要 {(time.time()-t0)/60:.1f} 分")
+    head = "中断" if interrupted else "完了"
+    print(f"\n{head}: 成功 {stat['ok']} / 失敗 {stat['ng']} / 所要 {(time.time()-t0)/60:.1f} 分")
     if modes:
         print("  モード分布: " + " / ".join(f"{k}={v}" for k, v in sorted(modes.items())))
+    if stat["ok"]:
+        print(f"  LLMのmodeがPython判定と食い違った行: {stat['mode_mismatch']} / {stat['ok']} "
+              f"（{stat['mode_mismatch']/stat['ok']*100:.1f}%。CSVにはPython判定を書いてある）")
     print(f"  出力: {out_path}")
     if stat["ng"]:
         print(f"  失敗行: {fail_path}（原因を確認して --resume で再実行できます）")
+    with open(out_path, encoding="utf-8-sig") as f:
+        total_done = max(0, sum(1 for _ in f) - 1)
+    print(f"  評価済み合計: {total_done} / {len(rows)} 行"
+          f"（残り {len(rows) - total_done} 行）")
+    if interrupted or total_done < len(rows):
+        print(f"\n  続きから再開するには:\n"
+              f"    uv run python evaluate_csv_with_llm_ymulti.py --resume "
+              f"--workers {a.workers}" + (" --verbose" if a.verbose else ""))
     print(f"\n次の手順: 出力CSVを {CFG.TRAIN_CSV_DIR}/ に置いて "
           f"python train_reward_network_ymulti.py を実行してください。")
 

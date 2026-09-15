@@ -51,6 +51,11 @@ DEPART_GRACE_S = 3.0
 # 現示が開いてからこの秒数の間は再起動の猶予とし、それを過ぎても動かなければ失敗とする。
 SIGNAL_CLEAR_GRACE_S = 5.0
 
+# 起点駅の停車フェーズから始める場合に必要な最小の出発間隔[秒]。
+# 開始時刻が標準停車ぶん（30秒）前倒しになるため、これを下回ると
+# 先行がまだ起点駅の構内にいる状態から始まってしまう。
+MIN_HEADWAY_WITH_START_DWELL = 70.0
+
 DELAY_DWELL_THRESHOLD_S = 30.0    # 先行の前駅出発遅延[秒]の閾値
 ASSUMED_DELAYED_DWELL_S = 45.0    # そのときの想定次駅停車時間[秒]
 OBSERVED_DWELL_LOOKAHEAD_S = 15.0 # 観測中（標準超過で停車中）の先読みマージン[秒]
@@ -67,7 +72,7 @@ class EnvironmentYMulti:
     """羽前成田→白兎→蚕桑を1エピソードで走る環境。"""
 
     # 観測ベクトルの次元（apex_ymulti.py がネットワーク定義に使う）
-    NUM_STATES = 40
+    NUM_STATES = 50
     NUM_ACTIONS = len(Actions)
 
     def __init__(self, time_step=1.0, load_reward_predictor=True, reward_mode="auto"):
@@ -104,7 +109,8 @@ class EnvironmentYMulti:
 
     # ------------------------------------------------------------------ reset
     def reset(self, delay=0.0, weight_correction=1.0, f_train_csv=None, headway=None,
-              forward_train_delay=None, start_section=0, start_position_offset=0.0):
+              forward_train_delay=None, start_section=0, start_position_offset=0.0,
+              dispatch=None, start_dwell=False):
         """エピソードを初期化する。
 
         Args:
@@ -114,6 +120,12 @@ class EnvironmentYMulti:
             forward_train_delay: 先行の出発遅延[秒]（既定は 標準出発間隔 − headway）
             start_section: 開始する区間index（0=羽前成田発）
             start_position_offset: 駅間途中から開始する場合のオフセット[km]
+            dispatch: 指令交信。`{"type": "sick", "station": 2, "time": None}`。
+                `station` は STATION_INDICES 上の位置（0=羽前成田/1=白兎/2=蚕桑）。
+                `time` を省略すると**先行が当該駅に到着した時刻**（＝事象の発生時刻）になる。
+            start_dwell: 起点駅に停車した状態から始めるか。
+                当該駅が白兎の指令（例: 白兎で急病人）では、自列車は**羽前成田に留まる**のが
+                正解になるため、起点駅にも発車判断のフェーズが必要になる。
         """
         self.section = int(start_section)
         self.departure_station = self.stations[self.section]
@@ -133,7 +145,10 @@ class EnvironmentYMulti:
         self.is_dwelling = False
         self.dwell_elapsed = 0.0
         self.dwell_station_index = None
+        self.dwell_sched_arrive = 0.0    # 停車中の駅の標準到着時刻[秒]（通算遅延の基準）
         self.departed_by_agent = False   # 直近の発車がエージェントの判断だったか（強制発車と区別）
+        self.suspended = False           # 運転見合わせ（人身事故）で終了したか
+        self._suspend_since = None
 
         self._last_speed_limit = max(self.train.current_speed_limit, 1.0)
         self._stall_check_t = self.t
@@ -150,6 +165,12 @@ class EnvironmentYMulti:
         self.goal_reached = False
         self.failed = False
         self.fail_reason = ""
+
+        # --- 指令交信 ---
+        self.dispatch = dict(dispatch) if dispatch else None
+        if self.dispatch and self.dispatch.get("type", "none") == "none":
+            self.dispatch = None
+        self.dispatch_time = None
         # 分析用の記録
         self.dwell_log = []       # [{"station", "arrive_t", "dwell", "forced"}]
 
@@ -176,8 +197,160 @@ class EnvironmentYMulti:
             c = self.fowerd_train_controls[idx]
             self.fowerd_train = Train(self.stations[-1]["position"], c["position"], c["speed"], 1.0)
         self._refresh_forward_times()
+        self._resolve_dispatch_time()
 
+        if start_dwell:
+            self._begin_start_dwell(delay)
+
+        self._validate_initial_gap()
         return self.normalized_state
+
+    def _validate_initial_gap(self):
+        """開始時点で先行列車がCBTC停止限界より近くにいないことを確かめる。
+
+        起点駅の停車フェーズから始める場合、開始時刻が標準停車ぶん巻き戻るため、
+        出発間隔が小さいと**先行がまだ起点駅の構内にいる**状態から始まってしまう
+        （実測: 出発間隔40秒 + start_dwell で車間38m）。
+        物理的にありえない初期条件なので、静かに学習させずここで弾く。
+        """
+        if self.fowerd_train is None:
+            return
+        gap = self.fowerd_train_remaining_distance
+        if gap < CFG.CBTC_HEAD_MARGIN_KM:
+            raise ValueError(
+                f"開始時点の車間 {gap*1000:.1f} m がCBTC停止限界 "
+                f"{CFG.CBTC_HEAD_MARGIN_KM*1000:.0f} m を下回っています"
+                f"（出発間隔 {self.headway} 秒 / 開始時刻 {self.t:.1f} 秒）。"
+                f"出発間隔を大きくしてください。"
+                f"起点駅の停車フェーズから始める場合は開始時刻が標準停車ぶん前倒しになるため、"
+                f"出発間隔は {MIN_HEADWAY_WITH_START_DWELL:.0f} 秒以上が必要です。")
+
+    # ------------------------------------------------------------ 指令交信
+    def _resolve_dispatch_time(self):
+        """指令を受信する時刻[秒]を決める。
+
+        既定は「**先行列車が当該駅の1つ手前の駅を発車した時刻**」とする。
+        先行が当該駅へ向かって走り出した時点で事象が把握され、指令が流れるという想定である。
+
+        【なぜ「当該駅への到着時刻」ではないのか】
+        出発間隔120秒に対し白兎→蚕桑の標準運転時間は130秒なので、
+        先行が蚕桑に着く時刻は自列車が白兎を発車する標準時刻とほぼ同時になる。
+        到着時刻を受信時刻にすると、指令が発車判断の**1ステップ後**に届いてしまい、
+        「事前に知って駅に留まる」という指令交信の目的が成立しない（実測で確認）。
+        手前の駅の発車時刻なら、蚕桑の指令は自列車が白兎に着く前に届く。
+
+        `dispatch["time"]` を明示すればその時刻を使う。
+        """
+        if not self.dispatch:
+            self.dispatch_time = None
+            return
+        t = self.dispatch.get("time")
+        if t is not None:
+            self.dispatch_time = float(t)
+            return
+        k = int(self.dispatch.get("station", 0))
+        offset = self.headway if self.headway is not None else 0.0
+        prev_pos = self.stations[k - 1]["position"] if 1 <= k < len(self.stations) else None
+        dep = self._forward_depart_time_at(prev_pos) if prev_pos is not None else None
+        if dep is not None:
+            self.dispatch_time = dep - offset
+            return
+        # 手前の駅が起点（先行の記録開始点）なら発車は t=0 とみなす
+        self.dispatch_time = -offset if prev_pos is not None else 0.0
+
+    def _forward_arrive_time_at(self, position):
+        """先行が位置 position の駅に到着するCSV時刻[秒]（停車しないならNone）"""
+        ctr = self.fowerd_train_controls
+        if not ctr or position is None:
+            return None
+        for c in ctr:
+            if abs(c["position"] - position) < 0.05 and c["speed"] < 0.5:
+                return float(c["time"])
+        return None
+
+    def _forward_depart_time_at(self, position):
+        """先行が位置 position の駅を発車するCSV時刻[秒]（該当なしはNone）"""
+        ctr = self.fowerd_train_controls
+        if not ctr or position is None:
+            return None
+        stopped = False
+        for c in ctr:
+            if abs(c["position"] - position) < 0.05 and c["speed"] < 0.5:
+                stopped = True
+            elif stopped and c["speed"] > 0.5 and c["position"] >= position - 0.05:
+                return float(c["time"])
+        return None
+
+    @property
+    def dispatch_active(self):
+        """指令を受信済みか（受信前は「指令なし」として扱う）"""
+        return (self.dispatch is not None and self.dispatch_time is not None
+                and self.t >= self.dispatch_time)
+
+    @property
+    def dispatch_type(self):
+        return self.dispatch["type"] if self.dispatch_active else "none"
+
+    @property
+    def dispatch_station_index(self):
+        """指令の当該駅（STATION_INDICES 上の位置）。指令なしは None。"""
+        return int(self.dispatch["station"]) if self.dispatch_active else None
+
+    @property
+    def dispatch_info(self):
+        """プロンプト・CSVに載せる指令交信の本文"""
+        if not self.dispatch_active:
+            return CFG.DISPATCH_TYPES["none"]["template"]
+        return CFG.dispatch_text(self.dispatch["type"], int(self.dispatch["station"]))
+
+    @property
+    def dispatch_elapsed(self):
+        """指令を受信してからの経過時間[秒]（未受信は0）"""
+        if not self.dispatch_active:
+            return 0.0
+        return max(0.0, self.t - self.dispatch_time)
+
+    @property
+    def dispatch_station_ahead(self):
+        """指令の当該駅が自列車の何駅先か。
+        1＝次駅／2＝その先／0以下＝通過済み。指令なしは -1。"""
+        k = self.dispatch_station_index
+        if k is None:
+            return -1.0
+        return float(k - self.section)
+
+    @property
+    def dispatch_expected_dwell(self):
+        """指令が示す「先行の当該駅での停車時間」[秒]（該当なしは0）"""
+        if not self.dispatch_active:
+            return 0.0
+        d = CFG.DISPATCH_TYPES[self.dispatch["type"]]
+        base = d["forward_dwell"] or CFG.STD_DWELL
+        return base + d["clear_bonus"]
+
+    # -------------------------------------------------- 起点駅での停車フェーズ
+    def _begin_start_dwell(self, delay):
+        """起点駅に停車した状態から始める（当該駅が次駅の指令に備える）。
+
+        標準停車30秒で発車すればちょうど標準発車時刻になるよう、
+        到着時刻を「標準発車時刻 − 標準停車時間」に置く。
+        """
+        self.dwell_sched_arrive = self.sched_departure[self.section] - CFG.STD_DWELL
+        self.t = self.dwell_sched_arrive + delay
+        self.section_start_t = self.t
+        self.episode_start_t = self.t
+        self.is_dwelling = True
+        self.dwell_elapsed = 0.0
+        self.dwell_station_index = self.section
+        self.dwell_log.append({"station": self.departure_station["name"],
+                               "arrive_t": self.t, "dwell": None, "forced": False,
+                               "stop_error_m": 0.0})
+        # 先行列車を新しい開始時刻へ同期し直す。
+        # reset() は t=標準発車時刻 で先行の初期位置を決めるが、起点駅の停車から始めると
+        # t が標準停車ぶん（30秒）巻き戻るため、同期し直さないと最初のステップで
+        # 先行が**後方へワープ**して車間が一気に詰まる（実測で車間45mまで接近した）。
+        self._sync_forward(0.0)
+        self._resolve_dispatch_time()
 
     # -------------------------------------------------------- 先行列車の時刻
     def _refresh_forward_times(self):
@@ -282,7 +455,19 @@ class EnvironmentYMulti:
             self._leave_dwell()
 
         done = False
-        if self.t >= CFG.total_scheduled_time() + CFG.TIME_OVER_MARGIN_S:
+        # 人身事故＝運転見合わせ。駅に停車してから所定時間でテストケースを終了する。
+        # 失敗ではない（指令に従って駅に留まったのが正しい結果）ため failed にはしない。
+        if self.is_dwelling and self.dispatch_active:
+            term = CFG.DISPATCH_TYPES[self.dispatch["type"]]["terminate_after_dwell"]
+            if term is not None:
+                if self._suspend_since is None:
+                    # 停車開始と指令受信の遅いほうを起点にする
+                    self._suspend_since = max(self.t - self.dwell_elapsed, self.dispatch_time)
+                if self.t - self._suspend_since >= term:
+                    done = True
+                    self.suspended = True
+                    self.dwell_log[-1]["dwell"] = self.dwell_elapsed
+        if not done and self.t >= CFG.total_scheduled_time() + CFG.TIME_OVER_MARGIN_S:
             done = True
             self.failed = True
             self.fail_reason = "タイムオーバー（停車中）"
@@ -303,6 +488,7 @@ class EnvironmentYMulti:
         self.is_dwelling = True
         self.dwell_elapsed = 0.0
         self.dwell_station_index = self.section + 1
+        self.dwell_sched_arrive = self.sched_arrival[self.section + 1]
         # 位置を駅にぴったり据えて次区間の基準にする（数cmの残差が距離計算に混ざるのを防ぐ）
         self.train.set_states(0.0, self.arrival_station["position"])
         self.section += 1
@@ -321,6 +507,7 @@ class EnvironmentYMulti:
         self._stall_check_t = self.t
         self._stall_check_pos = self.train.position
         self._stopped_free_since = None
+        self._suspend_since = None    # 発車したら運転見合わせの計時はやり直す
         self.pre_action = Actions.deceleration
         self.holding_time = 30.0
         self.prev_notch = None
@@ -504,6 +691,11 @@ class EnvironmentYMulti:
             "forward_dwell_elapsed": self.forward_dwell_elapsed,
             "forward_departed_next": self.forward_departed_next,
             "backward_info": "後続列車なし",
+            "dispatch_info": self.dispatch_info,
+            "dispatch_type": self.dispatch_type,
+            "dispatch_station_ahead": self.dispatch_station_ahead,
+            "dispatch_elapsed": self.dispatch_elapsed,
+            "dispatch_expected_dwell": self.dispatch_expected_dwell,
             "mode": "",
             "reward": "",
             "reason": "",
@@ -581,11 +773,39 @@ class EnvironmentYMulti:
 
     @property
     def time_step(self):
+        """制御周期[秒]。駅に近づくほど細かくする（**3段階**・設計メモ §10.15）。
+
+        従来は「駅手前100m以内は一律0.1秒」だったが、複数駅間では駅接近が2回になり
+        **全訪問の6割が0.1秒刻み**になっていた。0.1秒刻みでは
+        ①1決定あたりの報酬が ×0.1 に縮む ②ノッチを5秒保持するのに50回連続で
+        同じ行動を選ぶ必要がある、ため、ノコギリ運転から抜け出せない
+        （実測: 駅手前100mでノッチ保持が5秒以上の割合は0%・平均1.1秒。
+         単一区間の apex2 は駅接近が1回かつ終端で、巡航を32本のノッチ・保持5秒以上91%で走れていた）。
+
+        0.1秒の分解能が要るのは停止直前だけなので、中間に0.5秒の段を入れて
+        意思決定回数を半減させる。制動開始の分解能は0.5秒（50km/hで約7m）になるが、
+        最終20m以内は0.1秒のままなので停止精度は保てる。
+
+        【2026-09-13】当初は0.5秒の段に「25km/h超」の条件を付けていたが、
+        DQNは100m地点を中央値23.6km/hで通過しており条件を満たす行が0.9%しか無く、
+        実際に0.5秒になったのは走行行の1.2%だった。距離だけの条件に改めた。
+        併せて、信号抑止で停止している間は停車中と同じ1.0秒にする（案E）。
+
+        **報酬と割引はこの dt に自動で追随する**（`reward *= dt/base_time_step`、
+        Actor の `gamma ** (env.time_step / time_step)`）ので、実時間あたりの整合は保たれる。
+        """
         if self.is_dwelling:
             return CFG.DWELL_TIME_STEP
-        if self.position < self.arrival_station["position"] - 0.1:
+        # 【案E】信号に抑えられて停止している間は「待っているだけ」で、
+        # 0.1秒刻みで刻む意味が無い。停車中と同じ粗さにする。
+        if self.speed < CFG.SIGNAL_HOLD_SPEED and self.held_by_signal:
+            return CFG.DWELL_TIME_STEP
+        remain = self.arrival_station["position"] - self.position
+        if remain > CFG.STATION_APPROACH_KM:
             return self.__time_step
-        return self.__time_step * 0.1
+        if remain > CFG.FINAL_APPROACH_KM:
+            return self.__time_step * CFG.APPROACH_STEP_RATIO
+        return self.__time_step * CFG.FINAL_STEP_RATIO
 
     @property
     def station_remaining_distance(self):
@@ -600,7 +820,7 @@ class EnvironmentYMulti:
     def total_delay(self):
         """現在位置・停車経過に対する標準ダイヤからの遅延[秒]（0以上）。"""
         if self.is_dwelling:
-            std = self.sched_arrival[self.section] + min(self.dwell_elapsed, CFG.STD_DWELL)
+            std = self.dwell_sched_arrive + min(self.dwell_elapsed, CFG.STD_DWELL)
         else:
             std = self.sched_departure[self.section] + \
                 self.v_std_table.t_std(self.section, self.position)
@@ -660,6 +880,11 @@ class EnvironmentYMulti:
             return 0.0
         assumed = (ASSUMED_DELAYED_DWELL_S
                    if self.forward_train_delay >= DELAY_DWELL_THRESHOLD_S else CFG.STD_DWELL)
+        # (C) 指令交信: 当該駅が自列車の次駅なら、指令が示す停車時間を想定に反映する。
+        #     観測遅延（実際に標準を超えて停まっているのを見る）より**早く**知れるのが指令の価値であり、
+        #     発車判断を因果的に成立させる唯一の経路になる。
+        if self.dispatch_active and self.dispatch_station_index == self.section + 1:
+            assumed = max(assumed, self.dispatch_expected_dwell)
         obs = self.forward_observed_delay
         if obs > 0.0:
             assumed = max(assumed, CFG.STD_DWELL + obs + OBSERVED_DWELL_LOOKAHEAD_S)
@@ -708,19 +933,77 @@ class EnvironmentYMulti:
                 deceleration = True        # 最大停車時間に達したら強制発車（発車のみ）
             return np.array([coasting, acceleration, deceleration])
 
-        # 走行中（既存 environment2 と同じ扱い）
+        # 走行中
         if self.speed > self.current_speed_limit:
             acceleration = True            # 制限超過時は力行のみ禁止（惰行は許可）
         fp = self.fowerd_train_position
         if fp is not None and self.position > fp:
             acceleration = True            # 先行を追い越した＝衝突域。安全側で惰行も禁止
             coasting = True
+        # **走行中の追突を構造的に防ぐCBTC行動制限**（1ステップ先読み）。
+        # 駅に到着することより信号現示の順守が優先されるため、
+        # 停止限界の手前で止まれなくなるノッチは選ばせない。制動は常に許可する。
+        no_power, no_coast = self._cbtc_forbid()
+        acceleration = acceleration or no_power
+        coasting = coasting or no_coast
+        # **停止位置のオーバーランを構造的に防ぐ**（CBTCと同じ1ステップ先読み）。
+        # 駅を通過してしまうと物理的に取り返せないので、追突と同じ扱いにする。
+        s_power, s_coast = self._station_forbid()
+        acceleration = acceleration or s_power
+        coasting = coasting or s_coast
         return np.array([coasting, acceleration, deceleration])
+
+    def _station_forbid(self):
+        """停止窓を越えないための行動制限（1ステップ先読み・設計メモ §10.16）。
+
+        「そのノッチを1ステップ選んだ後、なお駅の停止窓（+STOP_WINDOW_AFTER_KM）の
+        内側に止まれるか」を判定し、止まれない力行・惰行を禁止する。制動は常に許可。
+        停止距離は `brake_curve_ymulti` の逆積分（数cm精度）を使う。
+
+        戻り値: (力行禁止, 惰行禁止)
+        """
+        p = self.arrival_station["position"]
+        limit = p + CFG.STOP_WINDOW_AFTER_KM      # 自列車の先頭が越えてはならない点[km]
+        if self.position >= limit:
+            return True, True                     # 既に越えている。制動のみ
+        dt = self.time_step
+        v, x = self.speed, self.position
+        out = []
+        for acc in (rsm.power_accel(x, v), rsm.coast_accel(x, v)):
+            v2 = max(0.0, v + acc * dt)
+            x2 = x + ((v + v2) / 2.0 / 3600.0) * dt
+            need = rsm.station_stop_distance_m(v2, p) / 1000.0
+            out.append((limit - x2) - need <= CFG.STATION_GUARD_KM)
+        return out[0], out[1]
+
+    def _cbtc_forbid(self):
+        """CBTC停止限界を越えないための行動制限（1ステップ先読み）。
+
+        「そのノッチを1ステップ選んだ後、なお停止限界の手前で止まれるか」を判定し、
+        止まれない力行・惰行を禁止する。先行列車は**前進しない**と仮定する（安全側）。
+        停止距離の推定は現在地点の勾配・曲線を一定とみなす近似なので、
+        `CFG.CBTC_GUARD_KM` の余裕を持たせる。
+
+        戻り値: (力行禁止, 惰行禁止)
+        """
+        fp = self.fowerd_train_position
+        if fp is None:
+            return False, False
+        limit = fp - CFG.CBTC_HEAD_MARGIN_KM      # 自列車の先頭が越えてはならない点[km]
+        dt = self.time_step
+        v, x = self.speed, self.position
+        out = []
+        for acc in (rsm.power_accel(x, v), rsm.coast_accel(x, v)):
+            v2 = max(0.0, v + acc * dt)
+            x2 = x + ((v + v2) / 2.0 / 3600.0) * dt
+            need = rsm.moving_stop_distance_m(v2, x2) / 1000.0
+            out.append((limit - x2) - need <= CFG.CBTC_GUARD_KM)
+        return out[0], out[1]
 
     # ------------------------------------------------------------ 観測ベクトル
     @property
     def normalized_state(self):
-        """DQN観測ベクトル（40次元）。各値はおおむね 0〜1 または −1〜1 に正規化する。"""
+        """DQN観測ベクトル（50次元）。各値はおおむね 0〜1 または −1〜1 に正規化する。"""
         raw = getattr(self, "last_raw_state", None)
         if raw is None or abs(raw["time"] - self.t) > 1e-9:
             # reset 直後や発車直後は最新の生状態がまだ無いので作る
@@ -748,6 +1031,8 @@ class EnvironmentYMulti:
 
         mode_oh = [0.0] * CFG.MODE_DIM
         mode_oh[CFG.MODE_INDEX.get(self.current_mode, 0)] = 1.0
+        dispatch_oh = [0.0] * CFG.DISPATCH_DIM
+        dispatch_oh[CFG.DISPATCH_INDEX.get(raw["dispatch_type"], 0)] = 1.0
 
         return np.array([
             # --- 自列車の走行状態（1-8） ---
@@ -787,18 +1072,29 @@ class EnvironmentYMulti:
             min(raw["forward_clear_remaining_time"], 300.0) / 300.0,
             min(raw["forward_dwell_elapsed"], 300.0) / 300.0,
             1.0 if raw["forward_departed_next"] == "発車済み" else 0.0,
-            # --- 駅停車・通算ダイヤ（34-38） ---
+            # --- 駅停車・通算ダイヤ（34-40） ---
             1.0 if self.is_dwelling else 0.0,
             min(self.dwell_elapsed, CFG.DWELL_MAX) / CFG.DWELL_MAX,
+            # 【2026-09-10 追加】報酬の「崖」と観測の解像度を一致させる2次元。
+            # 停車中の報酬は標準停車30秒を境に 0.5 → 0.16 と段差になるのに、
+            # 上の `dwell_elapsed/DWELL_MAX` では30秒付近の1秒が 0.0024 しか動かず
+            # （29秒=0.0690 / 30秒=0.0714 / 31秒=0.0738）、崖の位置を表現できない。
+            # 実測で先行なしでも90〜420秒の延発が残っていた一因（設計メモ §10.10）。
+            min(max(raw["dwell_over_std"], 0.0), 120.0) / 120.0,   # 標準停車からの超過
+            1.0 if (self.is_dwelling and self.dwell_elapsed >= CFG.DWELL_MIN) else 0.0,
             # 「先行クリア残時間 − 停止限界到達時間」。正なら今発車すると機外停車する見込み。
             np.clip(raw["forward_clear_remaining_time"] - raw["time_to_stop_limit"],
                     -200.0, 200.0) / 200.0,
             (self.n_sections - self.section) / float(self.n_sections),
             np.clip(raw["total_remaining_time"] / 400.0, -1.0, 1.5),
-            # --- 直前ノッチの継続時間（39） ---
+            # --- 直前ノッチの継続時間（41） ---
             min(self.prev_notch_duration, 30.0) / 30.0,
-            # --- 運転モード（40：hold_at_station を1次元で表す） ---
+            # --- 運転モード（42：hold_at_station を1次元で表す） ---
             mode_oh[CFG.MODE_INDEX["hold_at_station"]],
+            # --- 指令交信（43-48：種別one-hot / 49-50：当該駅の位置関係） ---
+            *dispatch_oh,
+            1.0 if raw["dispatch_station_ahead"] == 1.0 else 0.0,   # 当該駅＝次駅
+            1.0 if raw["dispatch_station_ahead"] >= 2.0 else 0.0,   # 当該駅＝2駅以上先
         ], dtype=np.float32)
 
     # -------------------------------------------------------------- ユーティリティ

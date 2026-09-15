@@ -25,6 +25,34 @@ MODE_LABELS = {"normal": "Normal", "delay_recovery": "DelayRecovery",
                "anti_mid_stop": "AntiMidStop", "spacing": "Spacing",
                "hold_at_station": "HoldAtStation"}
 
+# 描画用のモード判定に使う遅延の閾値[秒]
+DISPLAY_DELAY_TOL = 10.0
+
+
+def display_modes(modes, total_delays, tol=DISPLAY_DELAY_TOL):
+    """**描画専用**のモード列を作る。
+
+    `decide_mode()` は「どの基準で評価するか」を決める制御用の値で、
+    2026-09-12 の対策Aから**次駅への減速フェーズでは遅延していても normal を返す**
+    （減速局面で力行を高評価にすると駅を通過するため）。
+    そのため運転曲線の色も赤になり、「44秒遅れているのに赤」という見た目になっていた。
+
+    色は「いま遅延しているか」という**状態**を表すべきなので、ここでは
+    `total_delay` が `tol` 秒以上なら delay_recovery（緑）として塗る。
+    **報酬・観測・プロンプトには一切影響しない**（描画だけの読み替え）。
+
+    停車中（hold_at_station）と駅間停車防止（anti_mid_stop）はそのまま残す。
+    """
+    out = []
+    for m, d in zip(modes, total_delays):
+        if m in ("hold_at_station", "anti_mid_stop"):
+            out.append(m)
+        elif d is not None and float(d) >= tol:
+            out.append("delay_recovery")
+        else:
+            out.append(m)
+    return out
+
 _JP_FONTS = [
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
@@ -73,10 +101,19 @@ def _v_std_curves():
 
 
 def plot_run_curve(path, positions, speeds, modes, station_positions, limit_sections,
-                   title="", forward_positions=None, show_std=True):
-    """運転曲線（位置-速度）を描く。連続する同一モードをまとめて色分けする。"""
+                   title="", forward_positions=None, show_std=True,
+                   compare=None, compare_label=None, footer=None):
+    """運転曲線（位置-速度）を描く。連続する同一モードをまとめて色分けする。
+
+    compare に (positions, speeds) を渡すと灰色の破線で重ね描きする
+    （TASC上書き前の元曲線を比較表示するため）。
+    footer に文字列のリストを渡すと、グラフの下に等幅で1行ずつ並べる（走行指標の併記用）。
+    """
     jp = setup_japanese_font()
-    fig, ax = plt.subplots(figsize=(12, 7), dpi=160)
+    n_foot = len(footer) if footer else 0
+    # 下部に指標を並べるぶんだけ図を縦に伸ばす（1行あたり約0.26インチ）
+    fig_h = 7.0 + (0.34 + 0.26 * n_foot if n_foot else 0.0)
+    fig, ax = plt.subplots(figsize=(12, fig_h), dpi=160)
 
     # 背景: 駅の黒線・制限速度の階段線
     for k, p in enumerate(station_positions):
@@ -111,6 +148,11 @@ def plot_run_curve(path, positions, speeds, modes, station_positions, limit_sect
         ax.plot(positions[i:j + 1], speeds[i:j + 1], color=MODE_COLORS[m], lw=1.4, label=lbl)
         i = j
 
+    # 比較曲線（TASC上書き前）
+    if compare is not None and len(compare[0]) > 1:
+        ax.plot(compare[0], compare[1], color="#6a4c93", lw=1.3, ls=(0, (6, 2, 1, 2)),
+                alpha=0.9, label=compare_label or ("上書き前(DQN)" if jp else "before"))
+
     if forward_positions:
         for p in forward_positions:
             ax.axvline(p, color="dimgray", lw=1.0, ls=":")
@@ -123,6 +165,17 @@ def plot_run_curve(path, positions, speeds, modes, station_positions, limit_sect
     if title:
         ax.set_title(title, fontsize=11)
     fig.tight_layout()
+    if n_foot:
+        # 軸の下に余白を作り、そこへ等幅フォントで指標を並べる
+        bottom = (0.34 + 0.26 * n_foot) / fig_h
+        fig.subplots_adjust(bottom=bottom + 0.055)
+        # 日本語を含むので family は指定しない（setup_japanese_font が設定した
+        # 既定フォントを使う。monospace 指定だと日本語が豆腐になる）
+        fig.add_artist(plt.Line2D([0.045, 0.955], [bottom, bottom],
+                                  transform=fig.transFigure, color="0.7", lw=0.8))
+        for i, line in enumerate(footer):
+            fig.text(0.045, bottom - 0.012 - (0.26 / fig_h) * (i + 0.42), line,
+                     fontsize=9.5, va="top", color="0.15")
     fig.savefig(path)
     plt.close(fig)
 

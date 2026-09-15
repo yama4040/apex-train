@@ -32,6 +32,11 @@ import reward_features_ymulti as rf
 import histogram_loss as hl
 
 
+# ゲート確率の上限。1.0 にすると合成が完全に 0 になり行動の区別が消えるため、
+# わずかに回帰器の順序を残す（soft合成のときだけ効く）。
+GATE_MAX_PROB = 0.9
+
+
 class DirectRewardPredictorYMulti:
     def __init__(self,
                  model_path=CFG.REWARD_MODEL_PATH,
@@ -146,7 +151,14 @@ class DirectRewardPredictorYMulti:
             if self.head == "hl_gauss":
                 reg = float(np.dot(out, self.bin_centers))
                 if self.composition == "soft" and self.gate_model is not None:
-                    value = (1.0 - zero_prob) * reg
+                    # 【2026-09-11 追加・設計メモ §10.14】ゲート確率に上限を掛ける。
+                    # `delta_stop < 0`（もう止まれない）局面ではゲートが3ノッチとも 0.9999 を返し、
+                    # 合成が全部 0.000 になって**行動の区別が消えていた**（実測: 残94mで
+                    # 回帰器は 制動0.467 / 惰行0.210 / 力行0.180 と正しい順序を出していたのに、
+                    # 合成後は全て 0.0000）。DQNから「ブレーキをかける理由」が失われ、
+                    # 54km/h で駅を通過する挙動の直接原因になっていた。
+                    # 上限を掛けると順序が生き残る（制動0.047 / 惰行0.021 / 力行0.018）。
+                    value = (1.0 - min(zero_prob, GATE_MAX_PROB)) * reg
                 elif self.gate_model is not None:
                     value = 0.0 if zero_prob >= 0.5 else reg
                 else:

@@ -58,7 +58,7 @@ from actions import Actions
 
 import config_ymulti as CFG
 import reward_features_ymulti as rf
-from environment_ymulti import EnvironmentYMulti
+from environment_ymulti import EnvironmentYMulti, MIN_HEADWAY_WITH_START_DWELL as EnvironmentYMulti_MIN_HEADWAY
 import runcurve_plot_ymulti as rcp
 
 tf.config.set_visible_devices([], "GPU")
@@ -70,6 +70,23 @@ for _gpu in tf.config.list_physical_devices("GPU"):
 
 NUM_STATES = EnvironmentYMulti.NUM_STATES
 NUM_ACTIONS = len(Actions)
+
+# --- 駅停車中の発車判断を学習させるための設定（2026-09-10 追加・設計メモ §10.10）---
+# 【背景】先行列車も指令交信も無い（＝定時運行すべき）局面で、白兎の停車が90〜420秒に
+# 延びるサイクルが繰り返し現れていた。報酬関数は正しく30秒発車を最適としている
+# （実測の割引収益: 停車30秒 +34.05 / 90秒 −5.05 / 420秒 −103.89）ので、原因は学習側にある。
+# 【2026-09-11 改訂】停車を一律20にしたところ、**長時間停車のエピソードでリプレイが
+# 停車行に埋まり**、羽前成田→白兎の巡航がノコギリ運転に崩れた（設計メモ §10.11）。
+# 優先度は遷移1件ごとに付くので、420秒停車すると停車だけで 420×20＝8,400 の質量になり、
+# 巡航全体（約400件×0.5＝200）を42倍で圧倒していた（巡航シェア 3.0% → 1.3%）。
+# そこで**発車判断の局面に質量を集め、待ち続けの尾は下げる**配分に変える。
+# 尾を下げる根拠は報酬側にある: 状況①の待機は超過30秒（＝停車60秒）で0.0に飽和し、
+# 状況③の待機は経過によらず0.9で平坦なので、60秒を超えた待機の行には識別情報が無い。
+DWELL_PRIORITY = 3.0          # 停車中（発車判断の局面）の優先度補正
+DWELL_TAIL_PRIORITY = 1.0     # 判断の窓を超えた「待ち続け」の尾
+DWELL_DEPART_PRIORITY = 20.0  # 発車した遷移（＝判断の境界そのもの）
+DWELL_DECISION_WINDOW = 90.0  # ここまでを発車判断の局面とみなす停車経過[秒]
+DWELL_NSTEP = 5               # 停車中のみ n ステップリターンを使う
 
 
 def free_ray_refs(*refs):
@@ -98,20 +115,37 @@ def free_ray_refs(*refs):
 def sample_scenario(rng):
     """学習用のシナリオを1つ引く。
 
-    先行なし4割 / 先行あり6割。先行ありは惰行ポイント・両駅の停車時間・出発間隔をランダムに選ぶ。
+    先行なし3割 / 先行あり（指令なし）4割 / 指令交信あり3割。
     自列車の出発遅延は 0〜60秒（既存 apex2 は0〜20秒だが、複数駅間では
     **自列車が遅れているほど先行の延着を観測しやすくなる**ため、発車判断の学習に効く）。
     """
     ego_delay = rng.uniform(0.0, 60.0)
-    if rng.random() < 0.4:
+    r = rng.random()
+    if r < 0.3:
         return {"delay": ego_delay}
+
     coast = rng.choice(CFG.F_COAST_SPEEDS_TRAIN)
-    b = rng.choice(CFG.F_DWELL_B)
-    c = rng.choice(CFG.F_DWELL_C)
     headway = rng.uniform(40.0, 120.0)
-    return {"delay": ego_delay,
-            "f_train_csv": CFG.f_train_csv(coast, b, c),
-            "headway": headway}
+    if r < 0.7:
+        b, c = rng.choice(CFG.F_DWELL_PAIRS)
+        return {"delay": ego_delay,
+                "f_train_csv": CFG.f_train_csv(coast, b, c),
+                "headway": headway}
+
+    # 指令交信あり。先行列車の実軌道も指令の内容と一致させる（矛盾したデータを作らない）。
+    dtype = rng.choice([k for k in CFG.DISPATCH_ORDER if k != "none"])
+    station = rng.choice([1, 2])
+    kw = {"delay": ego_delay,
+          "f_train_csv": CFG.f_train_csv_for_dispatch(coast, dtype, station),
+          "headway": headway,
+          "dispatch": {"type": dtype, "station": station}}
+    if station == 1:
+        # 当該駅が白兎なら「羽前成田に留まる」判断が必要なので起点駅の停車フェーズから始める。
+        # このとき開始時刻が標準停車ぶん前倒しになるので、出発間隔に下限を設けないと
+        # 先行がまだ起点駅の構内にいる初期条件になってしまう。
+        kw["start_dwell"] = True
+        kw["headway"] = max(headway, EnvironmentYMulti_MIN_HEADWAY)
+    return kw
 
 
 def build_test_cases():
@@ -126,10 +160,61 @@ def build_test_cases():
                     "desc": f"Sim3_v{coast}_hw{int(hw)}_b{b}_c{c}",
                     "kw": {"f_train_csv": CFG.f_train_csv(coast, b, c), "headway": hw},
                 })
+    # 指令交信。当該駅＝蚕桑（白兎に留まるのが正解）と白兎（羽前成田に留まるのが正解）の両方。
+    for dtype in ("sick", "accident", "door", "emergency", "adjust"):
+        for station in (2, 1):
+            kw = {"f_train_csv": CFG.f_train_csv_for_dispatch(65, dtype, station),
+                  "headway": 120.0,
+                  "dispatch": {"type": dtype, "station": station}}
+            if station == 1:
+                kw["start_dwell"] = True
+            tc.append({"desc": f"Sim4_{dtype}_st{station}", "kw": kw})
     return tc
 
 
 TEST_CASES = build_test_cases()
+
+
+def to_nstep(raw, n_dwell):
+    """停車中の遷移だけ n ステップリターンに畳んで、学習用の遷移列を返す。
+
+    【なぜ停車中だけか】停車中は1秒刻みで最大420ステップ続くうえ、1ステップTDだと
+    Q(待機) がどんな値でも TD誤差が `−0.34 + (γ−1)·Q ≈ −0.4` と小さいままになり、
+    **待ち続ける連鎖が自己無撞着**になって値が下がらない
+    （実測: 停車が延びるほど Q が 14.2 → 21.9 と増加。真値は −100 前後）。
+    n ステップにすると「待つと −1.7」が一度に効く。
+
+    走行中は駅手前で 0.1秒刻みになりステップ幅が一定でないため n=1 のままにする。
+    割引は各ステップの gamma の**積**を使うので、窓が発車をまたいでも実時間として正しい。
+    中間ステップの行動は挙動方策のものなので、補正なしの n ステップリターン
+    （Ape-X と同じ割り切り）。
+
+    入力の各要素は9要素
+    `(state, action, reward, next_state, done, next_forbidden, gamma, priority, is_dwelling)`、
+    戻り値は末尾の is_dwelling を落とした8要素。
+    """
+    n_dwell = max(1, int(n_dwell))
+    if n_dwell == 1:
+        return [t[:8] for t in raw]
+    out = []
+    L = len(raw)
+    for i, tr in enumerate(raw):
+        st, ac, _r, _ns, _dn, _nf, _g, corr, is_dwell = tr
+        n = n_dwell if is_dwell else 1
+        R, G = 0.0, 1.0
+        last = tr
+        for k in range(n):
+            j = i + k
+            if j >= L:
+                break
+            r2, d2, g2 = raw[j][2], raw[j][4], raw[j][6]
+            R += G * r2
+            G *= g2
+            last = raw[j]
+            if d2:
+                break
+        out.append((st, ac, R, last[3], last[4], last[5], G, corr))
+    return out
 
 
 # =============================================================================
@@ -137,13 +222,16 @@ TEST_CASES = build_test_cases()
 # =============================================================================
 @ray.remote
 class Actor:
-    def __init__(self, pid, epsilon, gamma, time_step, reward_mode, double_dqn, seed):
+    def __init__(self, pid, epsilon, gamma, time_step, reward_mode, double_dqn, seed,
+                 dwell_nstep=DWELL_NSTEP, dwell_priority=DWELL_PRIORITY):
         tf.config.set_visible_devices([], "GPU")
         self.pid = pid
         self.time_step = time_step
         self.epsilon = epsilon
         self.__gamma = gamma
         self.double_dqn = double_dqn
+        self.dwell_nstep = int(dwell_nstep)
+        self.dwell_priority = float(dwell_priority)
         self.rng = random.Random(seed)
         self.env = EnvironmentYMulti(time_step, reward_mode=reward_mode)
         self.q_network = QNetwork(NUM_STATES)
@@ -185,6 +273,14 @@ class Actor:
 
             # 駅の直前ほど優先度を上げる（既存 apex2 と同じ考え方）
             priority_correction = (0.1 - (min(max(self.env.station_remaining_distance, 0.0), 0.1) + 0.001)) * 500 + 1
+            was_dwelling = self.env.is_dwelling
+            if was_dwelling:
+                # 【対策A】停車中は「次駅まで1.4km」なので距離ベースの補正が最低値(0.5)に
+                # 張り付き、駅接近(最大50.5)の遷移に埋もれていた。ただし一律に上げると
+                # 長時間停車で逆に巡航を締め出すので、判断の窓（標準停車+60秒）だけを厚くする。
+                priority_correction = (self.dwell_priority
+                                       if self.env.dwell_elapsed <= DWELL_DECISION_WINDOW
+                                       else DWELL_TAIL_PRIORITY)
             gamma = self.gamma
             next_state, reward, done = self.env.step(action)
             next_forbidden = self.env.forbidden_action
@@ -192,11 +288,15 @@ class Actor:
             executed = self.env.executed_action
             if executed is not None:
                 action = int(executed)
+            if was_dwelling and not self.env.is_dwelling:
+                priority_correction = DWELL_DEPART_PRIORITY   # 発車＝判断の境界そのもの
             self.buffer.append((state, action, reward, next_state, done,
-                                next_forbidden, gamma, priority_correction))
+                                next_forbidden, gamma, priority_correction, was_dwelling))
             state = next_state
             steps += 1
 
+        # 【対策B】停車中だけ n ステップリターンに畳む（後述 _to_nstep）
+        self.buffer = self._to_nstep(self.buffer)
         td_errors = self._td_errors()
         transitions = self.buffer
         self.buffer = []
@@ -209,6 +309,10 @@ class Actor:
         except Exception:
             pass
         return td_errors, transitions, self.pid, info
+
+    def _to_nstep(self, raw):
+        """停車中の遷移だけ n ステップリターンに畳む（実体は module 直下の to_nstep）。"""
+        return to_nstep(raw, self.dwell_nstep)
 
     def _td_errors(self):
         states = np.vstack([t[0] for t in self.buffer])
@@ -381,7 +485,7 @@ class Tester:
 
         for ci, tc in enumerate(TEST_CASES):
             state = env.reset(**tc["kw"])
-            positions, speeds, modes, times = [], [], [], []
+            positions, speeds, modes, times, delays = [], [], [], [], []
             f_positions, f_times = [], []
             rows = []
             ep_reward = 0.0
@@ -401,6 +505,7 @@ class Tester:
                 speeds.append(env.speed)
                 modes.append(env.current_mode)
                 times.append(env.t)
+                delays.append(env.total_delay)   # 描画用（色は実際の遅延で塗る）
                 if env.fowerd_train is not None:
                     f_positions.append(env.fowerd_train.position)
                     f_times.append(env.t)
@@ -415,6 +520,7 @@ class Tester:
             info = {
                 "case": ci, "desc": tc["desc"], "reward": ep_reward, "steps": steps,
                 "goal": bool(env.goal_reached), "failed": bool(env.failed),
+                "suspended": bool(getattr(env, "suspended", False)),
                 "reason": env.fail_reason, "arrival_t": env.t,
                 "schedule_t": CFG.total_scheduled_time(),
                 "delay_s": env.t - CFG.total_scheduled_time(),
@@ -451,14 +557,17 @@ class Tester:
                      f"（標準 {CFG.total_scheduled_time():.0f}s）/ 停車 {info['dwell_s']}s"
                      f" / 停止誤差 {info['stop_error_m']:+.2f}m")
             rcp.plot_run_curve(os.path.join(dir_name, f"{file_name}_{ci}.png"),
-                               positions, speeds, modes, station_positions, secs, title)
+                               positions, speeds,
+                               rcp.display_modes(modes, delays),  # 色は実際の遅延で塗る
+                               station_positions, secs, title)
             rcp.plot_diagram(os.path.join(dir_name, f"{file_name}_{ci}_diagram.png"),
                              times, positions, station_positions, title,
                              f_times or None, f_positions or None)
 
         with open(os.path.join(dir_name, f"{file_name}_summary.json"), "w", encoding="utf-8") as f:
             json.dump(summary, f, ensure_ascii=False, indent=2)
-        n_goal = sum(1 for s in summary if s["goal"])
+        # 運転見合わせ（人身事故）は失敗ではないので到達扱いに含める
+        n_goal = sum(1 for s in summary if s["goal"] or s["suspended"])
         return total_reward, file_name, n_goal, summary[0]["reward"]
 
 
@@ -466,7 +575,8 @@ class Tester:
 # main
 # =============================================================================
 def main(num_actors=6, gamma=0.9975, time_step=1.0, reward_mode="auto",
-         double_dqn=True, test_interval=50):
+         double_dqn=True, test_interval=100,
+         dwell_nstep=DWELL_NSTEP, dwell_priority=DWELL_PRIORITY):
     now = datetime.datetime.now()
     base = os.path.abspath(os.path.dirname(__file__))
     dir_name = os.path.join(base, CFG.DATA_DIR, now.strftime("%Y%m%d%H%M%S"))
@@ -476,9 +586,17 @@ def main(num_actors=6, gamma=0.9975, time_step=1.0, reward_mode="auto",
                    "reward_mode": reward_mode, "double_dqn": double_dqn,
                    "num_states": NUM_STATES, "stations": CFG.STATION_INDICES,
                    "running_times": CFG.RUNNING_TIMES, "dwell_min": CFG.DWELL_MIN,
-                   "dwell_max": CFG.DWELL_MAX, "test_cases": [t["desc"] for t in TEST_CASES]},
+                   "dwell_max": CFG.DWELL_MAX, "dwell_nstep": dwell_nstep,
+                   "dwell_priority": dwell_priority,
+                   "dwell_tail_priority": DWELL_TAIL_PRIORITY,
+                   "dwell_depart_priority": DWELL_DEPART_PRIORITY,
+                   "dwell_decision_window": DWELL_DECISION_WINDOW,
+                   "test_cases": [t["desc"] for t in TEST_CASES]},
                   f, ensure_ascii=False, indent=2)
     print(f"[apex_ymulti] 出力先: {dir_name}")
+    print(f"  停車判断: nステップ={dwell_nstep} / 優先度補正={dwell_priority:.1f}"
+          f"（経過{DWELL_DECISION_WINDOW:.0f}秒超の待ち続けは{DWELL_TAIL_PRIORITY:.1f}"
+          f" / 発車の遷移は{DWELL_DEPART_PRIORITY:.0f}）")
     print(f"  観測 {NUM_STATES} 次元 / 行動 {NUM_ACTIONS} / Double DQN={double_dqn} / "
           f"報酬={reward_mode} / テストケース {len(TEST_CASES)} 件")
 
@@ -486,7 +604,8 @@ def main(num_actors=6, gamma=0.9975, time_step=1.0, reward_mode="auto",
     epsilons = np.linspace(0.001, 0.4, num_actors, dtype=np.float32)
     beta = 0.4
     actors = [Actor.remote(pid=i, epsilon=float(epsilons[i]), gamma=gamma, time_step=time_step,
-                           reward_mode=reward_mode, double_dqn=double_dqn, seed=1000 + i)
+                           reward_mode=reward_mode, double_dqn=double_dqn, seed=1000 + i,
+                           dwell_nstep=dwell_nstep, dwell_priority=dwell_priority)
               for i in range(num_actors)]
     replay = Replay(buffer_size=2 ** 19)
     learner = Learner.remote(time_step=time_step, double_dqn=double_dqn)
@@ -593,7 +712,8 @@ def main(num_actors=6, gamma=0.9975, time_step=1.0, reward_mode="auto",
                     pass
                 actors = [Actor.remote(pid=i, epsilon=float(epsilons[i]), gamma=gamma,
                                        time_step=time_step, reward_mode=reward_mode,
-                                       double_dqn=double_dqn, seed=1000 + i + update_cycles)
+                                       double_dqn=double_dqn, seed=1000 + i + update_cycles,
+                                       dwell_nstep=dwell_nstep, dwell_priority=dwell_priority)
                           for i in range(num_actors)]
                 learner = Learner.remote(time_step=time_step, double_dqn=double_dqn)
                 tester = Tester.remote(time_step, reward_mode)
@@ -619,7 +739,14 @@ if __name__ == "__main__":
     ap.add_argument("--reward", choices=["auto", "nn", "rule"], default="auto",
                     help="auto=報酬NNがあればNN・無ければ暫定ルール / nn=NN固定 / rule=暫定ルール固定")
     ap.add_argument("--no-double", action="store_true", help="Double DQN を無効にする（従来動作）")
-    ap.add_argument("--test-interval", type=int, default=50)
+    ap.add_argument("--test-interval", type=int, default=100,
+                    help="テストケースを保存する間隔[サイクル]（既定100）")
+    ap.add_argument("--dwell-nstep", type=int, default=DWELL_NSTEP,
+                    help=f"駅停車中のnステップリターン（既定{DWELL_NSTEP}・1で従来の1ステップTD）")
+    ap.add_argument("--dwell-priority", type=float, default=DWELL_PRIORITY,
+                    help=f"駅停車中（発車判断の局面）の優先度補正（既定{DWELL_PRIORITY:.1f}・"
+                         f"経過{DWELL_DECISION_WINDOW:.0f}秒超は{DWELL_TAIL_PRIORITY:.1f}固定）")
     a = ap.parse_args()
     main(num_actors=a.actors, gamma=a.gamma, time_step=a.time_step, reward_mode=a.reward,
-         double_dqn=not a.no_double, test_interval=a.test_interval)
+         double_dqn=not a.no_double, test_interval=a.test_interval,
+         dwell_nstep=a.dwell_nstep, dwell_priority=a.dwell_priority)
