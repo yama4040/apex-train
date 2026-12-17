@@ -1,0 +1,13 @@
+{
+  "name": "東西線の評価用データ 2回目（3,793行）",
+  "line": "tozai",
+  "route": "tozai",
+  "in_dir": "評価用csv_Tozai_ymulti_2回目",
+  "out_dir": "評価済ログ_Tozai_ymulti_2回目",
+  "workers": 3,
+  "expect_prompt": "t27",
+  "cwd": "/home/haru1/apex-train",
+  "env": {},
+  "args": [],
+  "結果": "完了 3335/3335"
+}

@@ -1,0 +1,192 @@
+{
+  "section": 1,
+  "departure": "木場",
+  "arrival": "門前仲町",
+  "departure_km": 15.0473,
+  "arrival_km": 13.9893,
+  "distance_m": 1058.0,
+  "target_time": 85.0,
+  "min_time": 78.95,
+  "method": "dp",
+  "v_hold": null,
+  "coast_start_m": 453.3,
+  "arrival_time": 85.0,
+  "stop_error_m": -0.003,
+  "v_max": 71.08,
+  "max_over_atc_kmh": -3.92,
+  "energy_kJ_per_t": 249.59,
+  "brake_kJ_per_t": 68.19,
+  "notch_changes": 4,
+  "short_phases": 0,
+  "sawtooth": 0,
+  "notch_seconds": {
+    "力行": 30.2,
+    "惰行": 39.1,
+    "制動": 15.7
+  },
+  "phases": [
+    {
+      "notch": "力行",
+      "seconds": 25.2,
+      "from_m": 0.0,
+      "to_m": 264.6,
+      "v_from": 0.0,
+      "v_to": 67.8
+    },
+    {
+      "notch": "惰行",
+      "seconds": 5.0,
+      "from_m": 264.8,
+      "to_m": 357.3,
+      "v_from": 67.8,
+      "v_to": 65.7
+    },
+    {
+      "notch": "力行",
+      "seconds": 5.0,
+      "from_m": 357.5,
+      "to_m": 453.1,
+      "v_from": 65.7,
+      "v_to": 71.1
+    },
+    {
+      "notch": "惰行",
+      "seconds": 34.1,
+      "from_m": 453.3,
+      "to_m": 959.9,
+      "v_from": 71.1,
+      "v_to": 44.0
+    },
+    {
+      "notch": "制動",
+      "seconds": 15.7,
+      "from_m": 960.0,
+      "to_m": 1058.0,
+      "v_from": 44.0,
+      "v_to": 1.3
+    }
+  ],
+  "dwell_at_arrival_s": 25.0,
+  "candidates": {
+    "pattern": {
+      "arrival_time": 84.97,
+      "stop_error_m": -0.001,
+      "v_max": 73.42,
+      "max_over_atc_kmh": -1.58,
+      "energy_kJ_per_t": 247.72,
+      "brake_kJ_per_t": 65.81,
+      "notch_changes": 4,
+      "short_phases": 1,
+      "sawtooth": 0,
+      "notch_seconds": {
+        "力行": 30.0,
+        "惰行": 39.5,
+        "制動": 15.4
+      },
+      "phases": [
+        {
+          "notch": "力行",
+          "seconds": 29.0,
+          "from_m": 0.0,
+          "to_m": 339.2,
+          "v_from": 0.0,
+          "v_to": 73.4
+        },
+        {
+          "notch": "惰行",
+          "seconds": 5.0,
+          "from_m": 339.4,
+          "to_m": 439.1,
+          "v_from": 73.4,
+          "v_to": 69.5
+        },
+        {
+          "notch": "力行",
+          "seconds": 1.0,
+          "from_m": 439.3,
+          "to_m": 458.9,
+          "v_from": 69.5,
+          "v_to": 70.2
+        },
+        {
+          "notch": "惰行",
+          "seconds": 34.5,
+          "from_m": 459.1,
+          "to_m": 963.3,
+          "v_from": 70.2,
+          "v_to": 43.2
+        },
+        {
+          "notch": "制動",
+          "seconds": 15.4,
+          "from_m": 963.4,
+          "to_m": 1058.0,
+          "v_from": 43.2,
+          "v_to": 1.3
+        }
+      ],
+      "v_hold": 74.0
+    },
+    "dp": {
+      "arrival_time": 85.0,
+      "stop_error_m": -0.003,
+      "v_max": 71.08,
+      "max_over_atc_kmh": -3.92,
+      "energy_kJ_per_t": 249.59,
+      "brake_kJ_per_t": 68.19,
+      "notch_changes": 4,
+      "short_phases": 0,
+      "sawtooth": 0,
+      "notch_seconds": {
+        "力行": 30.2,
+        "惰行": 39.1,
+        "制動": 15.7
+      },
+      "phases": [
+        {
+          "notch": "力行",
+          "seconds": 25.2,
+          "from_m": 0.0,
+          "to_m": 264.6,
+          "v_from": 0.0,
+          "v_to": 67.8
+        },
+        {
+          "notch": "惰行",
+          "seconds": 5.0,
+          "from_m": 264.8,
+          "to_m": 357.3,
+          "v_from": 67.8,
+          "v_to": 65.7
+        },
+        {
+          "notch": "力行",
+          "seconds": 5.0,
+          "from_m": 357.5,
+          "to_m": 453.1,
+          "v_from": 65.7,
+          "v_to": 71.1
+        },
+        {
+          "notch": "惰行",
+          "seconds": 34.1,
+          "from_m": 453.3,
+          "to_m": 959.9,
+          "v_from": 71.1,
+          "v_to": 44.0
+        },
+        {
+          "notch": "制動",
+          "seconds": 15.7,
+          "from_m": 960.0,
+          "to_m": 1058.0,
+          "v_from": 44.0,
+          "v_to": 1.3
+        }
+      ],
+      "phi_s": 0.2,
+      "deadline_s": 85.624,
+      "policy_overrides": 0
+    }
+  }
+}

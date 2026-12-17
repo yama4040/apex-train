@@ -69,18 +69,40 @@ def _bucket(v, edges, labels):
     return labels[-1]
 
 
+def backward_key(r):
+    """後続列車の状況を4つに分ける（2026-09-29追加）。
+
+    プロンプトの Step B-2 は「乖離の符号」と「後続が自列車に達する時間」で
+    発車／待機の正解が入れ替わる。この軸が無いと、後続ありの行が既存セルに
+    埋もれて間引かれ、**新しい発車判断の帯がデータに残らない**。
+    """
+    if "後続列車なし" in str(r.get("backward_info", "")):
+        return "後続なし"
+    dev = float(r.get("headway_deviation") or 0.0)
+    reach = float(r.get("backward_time_to_ego") or 600.0)
+    # 【実測】乖離の符号と後続の距離は同じことを言っている（相関 −0.69）。
+    # 乖離 −45 秒以下の行では後続到達時間が最小 127 秒＝接近していないので、
+    # 「乖離負・後続接近」というセルは**構造的に空**になる。軸を分けない。
+    if dev >= CFG.SPACING_DEVIATION_S:
+        return "乖離正(後続接近)" if reach <= 120.0 else "乖離正(後続遠い)"
+    if dev <= -CFG.SPACING_HOLD_DEVIATION_S:
+        return "乖離負(後続遠い)"
+    return "乖離小"
+
+
 def strata_key(r):
     """停車行1件の層（セル）を返す。"""
     act = "発車" if r["current_notch"] == "力行（加速）中" else "待機"
     station = CFG.STATION_NAMES_JA[CFG.STATION_INDICES[int(r["section"])]]
     disp = r["dispatch_type"] or "none"
+    bwd = backward_key(r)
     if float(r["dwell_elapsed"]) < CFG.DWELL_MIN:
-        return (station, act, "最低停車未満", "最低停車未満", disp)
+        return (station, act, "最低停車未満", "最低停車未満", disp, bwd)
     margin = float(r["time_to_stop_limit"]) - 30.0 - float(r["forward_clear_remaining_time"])
     return (station, act,
             _bucket(margin, MARGIN_EDGES, MARGIN_LABELS),
             _bucket(float(r["dwell_over_std"]), OVER_EDGES, OVER_LABELS),
-            disp)
+            disp, bwd)
 
 
 # =============================================================================
@@ -122,6 +144,26 @@ def build_scenarios():
                 if station == 1:
                     kw["start_dwell"] = True
                 sc.append((f"disp_{dtype}_st{station}_hw{int(hw)}", kw))
+
+    # --- 後続列車あり（2026-09-29追加）---
+    # 発車と待機の正解が「乖離の符号」と「後続の接近」で入れ替わる帯を作る。
+    # 0秒＝標準票の基準（乖離ほぼ0）／120秒＝1本分／360秒＝大幅遅延（乖離が負に数百秒）。
+    for bd in (0.0, 120.0, 360.0):
+        for b, c in ((30, 30), (30, 180), (30, 300)):
+            for hw in (120.0, 90.0):
+                sc.append((f"bw{int(bd)}_b{b}_c{c}_hw{int(hw)}",
+                           {"f_train_csv": CFG.f_train_csv(65, b, c), "headway": hw,
+                            "backward_delay": bd}))
+        # 起点駅の停車から始める（羽前成田に留まるか発車するかの判断が採れる）
+        sc.append((f"bw{int(bd)}_sd", {"f_train_csv": CFG.f_train_csv(65, 300, 30),
+                                       "headway": 120.0, "backward_delay": bd,
+                                       "start_dwell": True}))
+        # 指令交信と後続が同時にある局面（留まるべき指令 vs 後続が押してくる）
+        for dtype in ("door", "sick"):
+            sc.append((f"bw{int(bd)}_disp_{dtype}",
+                       {"f_train_csv": CFG.f_train_csv_for_dispatch(65, dtype, 2),
+                        "headway": 120.0, "backward_delay": bd,
+                        "dispatch": {"type": dtype, "station": 2}}))
     return sc
 
 

@@ -1,0 +1,8 @@
+退避日時: 2026-10-22 15:29:45
+train_reward_network_ymulti.py が上書きする直前の本番モデル一式。
+
+戻し方:
+  cp direct_reward_ymulti_backup_20261022152945/direct_reward_model_ymulti.h5 direct_reward_model_ymulti.h5
+  cp direct_reward_ymulti_backup_20261022152945/direct_reward_gate_ymulti.h5 direct_reward_gate_ymulti.h5
+  cp direct_reward_ymulti_backup_20261022152945/direct_reward_scaler_ymulti.pkl direct_reward_scaler_ymulti.pkl
+  cp direct_reward_ymulti_backup_20261022152945/direct_reward_manifest_ymulti.json direct_reward_manifest_ymulti.json

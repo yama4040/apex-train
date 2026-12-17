@@ -1,0 +1,12 @@
+{
+  "name": "東西線 t31 の本評価（7回目・01 基準変更39行〔元の鍵〕・02 延びの観測 164状態482行）",
+  "line": "tozai",
+  "route": "tozai",
+  "in_dir": "評価用csv_Tozai_ymulti_7回目",
+  "out_dir": "評価済ログ_Tozai_ymulti_7回目",
+  "workers": 3,
+  "expect_prompt": "t31",
+  "cwd": "/home/haru1/apex-train",
+  "env": {},
+  "args": []
+}

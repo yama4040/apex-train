@@ -1,0 +1,13 @@
+{
+  "name": "山形 v30 本評価（日中の運転・走行中の間隔調整なし・駅で留まり始める乖離120秒 670行）",
+  "line": "yamagata",
+  "route": "ext5",
+  "in_dir": "/home/haru1/apex-train/評価用csv_Yamagata_v30",
+  "out_dir": "/home/haru1/apex-train/評価済ログ_Yamagata_v30",
+  "workers": 3,
+  "expect_prompt": "v30",
+  "cwd": "/home/haru1/apex-train",
+  "env": {},
+  "args": [],
+  "結果": "完了 670/670"
+}

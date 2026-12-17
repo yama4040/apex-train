@@ -1,0 +1,13 @@
+{
+  "name": "山形 v29 本評価（重なる局面は帯を優先・LLM が遅延回復を選んでいた行の評価し直し 247行）",
+  "line": "yamagata",
+  "route": "ext5",
+  "in_dir": "/home/haru1/apex-train/評価用csv_Yamagata_v29",
+  "out_dir": "/home/haru1/apex-train/評価済ログ_Yamagata_v29",
+  "workers": 3,
+  "expect_prompt": "v29",
+  "cwd": "/home/haru1/apex-train/v29_staging",
+  "env": {},
+  "args": [],
+  "結果": "完了 247/247"
+}

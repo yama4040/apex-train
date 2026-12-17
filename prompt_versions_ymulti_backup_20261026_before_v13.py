@@ -1,0 +1,437 @@
+# -*- coding: utf-8 -*-
+"""
+プロンプトの世代と、**世代ごとに基準が変わった行**を1か所で定義する（設計メモ §10.26〜10.28）。
+
+学習データを作り直すとき（refresh_train_data_ymulti.py）は、古い世代で評価された行のうち、
+その後の修正で基準が変わった行を使わない（新しい基準で評価し直したラベルを使う）。
+
+    v2  2026-09-29〜10-06   第2世代（後続列車・間隔調整・モードの重複）
+    v3  2026-10-06          停車完了ではノコギリを判定しない／巡航の速すぎ（＋5km/h以上）は0.5上限
+    v4  2026-10-07          巡航の速すぎを＋2km/hから段階的に下げる（＋2〜5km/hの帯が変わった）
+    v5  2026-10-07          巡航の定速保持の力行（v_std −2〜0km/h）を高く評価する／車間の標準票を
+                            標準運転で作り直した（後続列車がいる行は乖離とモードが変わった）
+    v6  2026-10-09          プロンプトの全面整理（docs/ymulti_評価プロンプト見直し指摘_v5.md）と、値の決まって
+                            いなかった局面の規則化。基準が変わった行は changed_in_v6() の11区分
+        2026-10-12          v6 のまま規則を1つ足した: 先行が次駅を発車して信号が開通した直後の再加速は
+                            力行0.9・惰行と制動0.05（減速フェーズの規則より優先。利用者の判断）。該当は少数
+                            （学習データ7行）なので世代は分けず、規則から外れたラベルは label_checks_ymulti の
+                            「信号開通後の再加速の値から大きく外れる」で外す（世代を問わず当たる）
+    v7  2026-10-13          利用者の判断: ①標準運転曲線の加速区間（巡航でも標準運転曲線がまだ全力で加速している区間）の
+                            力行を標準運転曲線どおりの加速（0.9）・惰行を早すぎる惰行（0.4）にする ②遅延回復は制限速度
+                            ぎりぎりまで使う（落ちてきたら再力行・今惰行しても定刻に着ける見込みなら加速しない）。遅延回復の
+                            成立条件から「v_std を10km/h以上上回っていない」を外した。基準が変わった行は changed_in_v7_parts()
+                            （v6 と v7 のルール報酬で値が0.15以上動く行と、モードの判定が変わる行。v6 のルール報酬・モード判定は
+                            控えのファイル *_backup_20261013_before_v7.py をそのまま使う）
+    v8  2026-10-20          利用者の判断: ①先行待ち（どのノッチも0.5）は、先行がまだ次駅にいるか、停止限界が近すぎて
+                            力行できない間だけ。先行が発車して動き出せるようになったら信号開通後の再加速で評価する
+                            ②早着したら時刻表どおりに発車する（ダイヤの発車時刻より前の発車は早発: 待機0.9・発車0.1）。
+                            超過は発車予定（標準停車30秒の終わりとダイヤの発車時刻の遅い方）から数える。基準が変わった行は
+                            changed_in_v8_parts()（v7 と v8 のルール報酬で値が0.15以上動く行。v7 のルール報酬は控えの
+                            ファイル *_backup_20261020_before_v8.py をそのまま使う）
+        2026-10-21          v8 のまま: 信号開通後の再加速は値を確定（ノコギリ運転の上限・継続の加点を当てない。利用者の判断）
+    v9  2026-10-21          利用者の判断: 遅延回復で必要な速度が天井に張り付いているときの維持帯を天井−6.5〜−1.5km/h（5km/h幅）
+                            にし、帯の中は今の脚（1歩前のノッチ）を続ける方を高くする（加速している途中: 力行0.9・惰行0.5、
+                            惰行している途中: 惰行0.9・力行0.5。以前は帯−6〜−2km/h の中が力行・惰行とも0.85）。基準が変わった行は
+                            changed_in_v9_parts()（v8 と v9 のルール報酬で遅延回復の値が0.15以上動く行。v8 のルール報酬は控えの
+                            ファイル rule_reward_ymulti_backup_20261021_before_v9.py をそのまま使う）。changed_in_v8 も v8 の控えと比べる
+    v10 2026-10-22          利用者の判断（A案）: 先行クリア残時間の見込み方を変えた（環境。規則は変えていない）。見込み（標準停車・
+                            指令の停車時間）を超えて先行が止まっている分は、超えた時間と同じくらいはまだ止まると見込む（最低15秒。
+                            以前は「超過＋15秒」でクリア残が15秒に張り付いた）。基準が変わった行は changed_in_v10_parts()（行の値から
+                            A案のクリア残・目標速度・現示回避速度を求め直し、ルール報酬が0.15以上動くかモードが変わる行）
+    v11 2026-10-22          利用者の判断: ①先行が次駅で標準停車を過ぎても止まっている間は加速をやめて惰行（惰行0.9・力行0.1・制動0.3）、
+                            5km/h以下に落ちたら勾配を考えた目安の速度まで力行して這って近づく（確定値）②先行が停車を延ばしたあと発車した直後の
+                            加速か惰行かは LLM が判断（確定値なし）③指令で長く止まる先行が当該駅にいる間は駅で待つ（待機0.9・発車0.05）。
+                            基準が変わった行は changed_in_v11_parts()（v10 と v11 のルール報酬で0.15以上動く行。v10 側は
+                            rule_reward_ymulti_backup_20261022_before_v11.py）
+"""
+import importlib.util
+import os
+
+import pandas as pd
+
+import config_ymulti as CFG
+import reward_features_ymulti as rf
+
+CURRENT = "v12"
+ORDER = {"v2": 2, "v3": 3, "v4": 4, "v5": 5, "v6": 6, "v7": 7, "v8": 8, "v9": 9, "v10": 10, "v11": 11, "v12": 12}
+
+
+def _cruise_normal(d):
+    return ((d["mode"].astype(str) == "normal") & d["phase"].astype(str).str.startswith("巡航")
+            & (pd.to_numeric(d["is_dwelling"], errors="coerce").fillna(0) < 0.5))
+
+
+def _over(d):
+    return pd.to_numeric(d["current_speed"], errors="coerce") - pd.to_numeric(d["v_std"], errors="coerce")
+
+
+def changed_in_v3(d):
+    """停車完了・通常運転の巡航で v_std を5km/h以上上回る行。"""
+    stop = d["phase"].astype(str).str.startswith("駅停車完了")
+    return stop | (_cruise_normal(d) & (_over(d) >= CFG.V_STD_OVER_CAP))
+
+
+def changed_in_v4(d):
+    """通常運転の巡航で v_std を2〜5km/h上回る行（＋5km/h以上の上限は v3 と同じ）。"""
+    o = _over(d)
+    return _cruise_normal(d) & (o >= CFG.V_STD_OVER_GRADE_START) & (o < CFG.V_STD_OVER_CAP)
+
+
+def changed_in_v5(d):
+    """後続列車がいる行（車間の標準票が変わった）と、通常運転の巡航で v_std −2〜0km/h の力行。"""
+    bwd = ~d["backward_info"].astype(str).str.contains("後続列車なし")
+    o = _over(d)
+    hold = (_cruise_normal(d) & d["current_notch"].astype(str).str.startswith("力行")
+            & (o >= -CFG.V_STD_OVER_GRADE_START) & (o < 0.0))
+    return bwd | hold
+
+
+def _num(d, c):
+    return pd.to_numeric(d[c], errors="coerce") if c in d.columns else pd.Series(float("nan"), index=d.index)
+
+
+def changed_in_v6_parts(d):
+    """v6 で基準が変わった行を、理由ごとのマスクで返す（{理由: マスク}）。
+
+    文面だけを整えた箇所（役割・路線名・評価対象の書き方・用語・重複の削除）は基準の変更に数えない
+    （v5 と v6 で同じ行を評価し比べる対比較で確かめる）。
+    """
+    import rule_reward_ymulti as rr        # 停止限界待ちの判定はルール報酬と同じ関数を使う
+    run = _num(d, "is_dwelling").fillna(0) < 0.5
+    phase = d["phase"].astype(str)
+    notch = d["current_notch"].astype(str)
+    cruise = run & phase.str.startswith("巡航")
+    cruise_n = _cruise_normal(d)
+    power, brake = notch.str.startswith("力行"), notch.str.startswith("ブレーキ")
+    o = _over(d)
+    hold, prev = _num(d, "holding_time"), _num(d, "prev_notch_duration")
+    spd, sig, eff = _num(d, "current_speed"), _num(d, "signal_speed"), _num(d, "delta_stop_eff")
+    rows = d.to_dict("records")
+    n_modes = pd.Series([len(rf.active_modes(r)) if r.get("is_dwelling") not in (1, 1.0, "1", "1.0") else 1
+                         for r in rows], index=d.index)
+    clear, reach = _num(d, "forward_clear_remaining_time"), _num(d, "time_to_stop_limit")
+    bwd = ~d["backward_info"].astype(str).str.contains("後続列車なし")
+    sfs_none = d["signal_free_speed"].astype(str).str.strip().isin(["", "nan", "None"])
+    return {
+        "モードの重複（LLMが選ぶ）": run & (n_modes >= 2),
+        "即0.0（delta_stop_eff）と信号のわずかな超過": run & (((spd > 0.5) & ((~brake & (eff <= 0)) | (brake & (eff < -5))))
+                                                      | (spd > sig + 0.5)),
+        "巡航のノコギリ（直前3.5〜5秒）": cruise & (hold < 5) & (prev >= 3.5) & (prev < 5),
+        "速すぎの帯で加点が上限を超えていた": cruise_n & (o >= CFG.V_STD_OVER_GRADE_START) & (hold >= 5) & ~power,
+        "v_std＋0〜2km/h の力行": cruise_n & power & (o >= 0) & (o < CFG.V_STD_OVER_GRADE_START),
+        "下り勾配の v_std 付近の力行": cruise_n & power & (_num(d, "coast_accel") > 0) & (o > -5)
+                                       & (o < CFG.V_STD_OVER_GRADE_START),
+        "現示回避速度なしの走行": run & sfs_none,
+        "停止限界の手前で先行待ち": pd.Series([bool(rr.waiting_at_limit(r)) for r in rows], index=d.index),
+        "停車中・後続あり・状況①": (~run) & bwd & (_num(d, "dwell_elapsed") >= _num(d, "dwell_min"))
+                                   & (clear <= reach - 30.0),
+        "停車完了の継続加点": phase.str.startswith("駅停車完了") & (hold >= 5),
+        "遅延回復の v_std 付近": run & (d["mode"].astype(str) == "delay_recovery") & (o >= 0) & (o < 1.0),
+    }
+
+
+def changed_in_v6(d):
+    """v6 で基準が変わった行（changed_in_v6_parts の和）。"""
+    m = pd.Series(False, index=d.index)
+    for part in changed_in_v6_parts(d).values():
+        m |= part.fillna(False)
+    return m
+
+
+_FROZEN = {}
+
+
+def _frozen(name, fname):
+    """世代の判定に使う、変更前の版のモジュール（控えのファイルをそのまま読み込む）。"""
+    if name not in _FROZEN:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), fname)
+        spec = importlib.util.spec_from_file_location(name, path)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        _FROZEN[name] = m
+    return _FROZEN[name]
+
+
+V7_VALUE_TOL = 0.15     # v6 と v7 のルール報酬の値がこれ以上動いた行を「基準が変わった」とする
+
+
+def changed_in_v7_parts(d):
+    """v7 で基準が変わった行を、理由ごとのマスクで返す（{理由: マスク}）。
+
+    遅延回復の行をすべて対象にすると、表が変わっても値がほとんど動かない行（v_std を大きく下回る遅延回復の力行など）まで
+    評価し直しになるので、v6 と v7 のルール報酬（プロンプトの実行可能な下書き）で値が V7_VALUE_TOL 以上動く行に絞る。
+    モードが重複していて遅延回復が成立する行は、LLM が遅延回復を重んじて評価した場合の値も比べる。
+    """
+    import rule_reward_ymulti as rr_new
+    rf_old = _frozen("reward_features_ymulti_v6", "reward_features_ymulti_backup_20261013_before_v7.py")
+    rr_old = _frozen("rule_reward_ymulti_v6", "rule_reward_ymulti_backup_20261013_before_v7.py")
+    run = (_num(d, "is_dwelling").fillna(0) < 0.5).values
+    acc, dr, mode_ch = [], [], []
+    for i, r in enumerate(d.to_dict("records")):
+        if not run[i]:
+            acc.append(False); dr.append(False); mode_ch.append(False)
+            continue
+        mo = [m[0] for m in rf_old.active_modes(r)]
+        mn = [m[0] for m in rf.active_modes(r)]
+        dv = abs(rr_old.evaluate(dict(r), mode=mo[0]) - rr_new.evaluate(dict(r), mode=mn[0]))
+        if "delay_recovery" in mo and "delay_recovery" in mn:
+            dv = max(dv, abs(rr_old.evaluate(dict(r), mode="delay_recovery") - rr_new.evaluate(dict(r), mode="delay_recovery")))
+        big = dv >= V7_VALUE_TOL
+        in_acc = rf.in_std_accel(r)
+        mode_ch.append(mo != mn)
+        acc.append(big and in_acc and "delay_recovery" not in mn)
+        dr.append(big and not (in_acc and "delay_recovery" not in mn))
+    idx = d.index
+    return {
+        "標準運転曲線の加速区間": pd.Series(acc, index=idx),
+        "遅延回復（制限速度ぎりぎりまで・定刻の見込み）": pd.Series(dr, index=idx),
+        "モードの判定が変わった（遅延回復の条件）": pd.Series(mode_ch, index=idx),
+    }
+
+
+def changed_in_v7(d):
+    """v7 で基準が変わった行（changed_in_v7_parts の和）。"""
+    m = pd.Series(False, index=d.index)
+    for part in changed_in_v7_parts(d).values():
+        m |= part.fillna(False)
+    return m
+
+
+V8_VALUE_TOL = 0.15     # v7 と v8 のルール報酬の値がこれ以上動いた行を「基準が変わった」とする
+
+
+def changed_in_v8_parts(d):
+    """v8 で基準が変わった行を、理由ごとのマスクで返す（{理由: マスク}）。
+
+    ①先行待ちの範囲: 走行中の行で、v7 と v8 で先行待ちの判定が変わり、値が V8_VALUE_TOL 以上動く行
+      （先行が発車して動き出せるのに先行待ち〔0.5〕だった行）
+    ②ダイヤの発車時刻: 駅停車中の行で、v7 と v8 の値が V8_VALUE_TOL 以上動く行（早着して発車時刻前の行、
+      発車予定からの超過の数え方が変わった行）
+    """
+    # 【2026-10-21】v8 の基準は固定した v8（v9 にする前の控え）。今のルール報酬は v9 なので、比べると v9 の変更まで v8 に数えてしまう
+    rr_new = _frozen("rule_reward_ymulti_v8", "rule_reward_ymulti_backup_20261021_before_v9.py")
+    rr_old = _frozen("rule_reward_ymulti_v7", "rule_reward_ymulti_backup_20261020_before_v8.py")
+    dw = (_num(d, "is_dwelling").fillna(0) >= 0.5).values
+    wait, tt = [], []
+    for i, r in enumerate(d.to_dict("records")):
+        if dw[i]:
+            dv = abs(rr_old.evaluate(dict(r), mode="hold_at_station") - rr_new.evaluate(dict(r), mode="hold_at_station"))
+            tt.append(dv >= V8_VALUE_TOL)
+            wait.append(False)
+            continue
+        tt.append(False)
+        if bool(rr_old.waiting_at_limit(r)) == bool(rr_new.waiting_at_limit(r)):
+            wait.append(False)
+            continue
+        m = [x[0] for x in rf.active_modes(r)][0]
+        wait.append(abs(rr_old.evaluate(dict(r), mode=m) - rr_new.evaluate(dict(r), mode=m)) >= V8_VALUE_TOL)
+    idx = d.index
+    return {
+        "先行待ちの範囲（先行の発車後は再加速）": pd.Series(wait, index=idx),
+        "ダイヤの発車時刻（早発・発車予定からの超過）": pd.Series(tt, index=idx),
+    }
+
+
+def changed_in_v8(d):
+    """v8 で基準が変わった行（changed_in_v8_parts の和）。"""
+    m = pd.Series(False, index=d.index)
+    for part in changed_in_v8_parts(d).values():
+        m |= part.fillna(False)
+    return m
+
+
+V9_VALUE_TOL = 0.15     # v8 と v9 のルール報酬の値がこれ以上動いた行を「基準が変わった」とする
+
+
+def changed_in_v9_parts(d):
+    """v9 で基準が変わった行を、理由ごとのマスクで返す（{理由: マスク}）。
+
+    遅延回復の維持帯: 走行中で遅延回復が成立する行のうち、v8 と v9 のルール報酬で遅延回復の値が V9_VALUE_TOL 以上動く行
+    （維持帯の中で今の脚と違うノッチの行・帯の端が動いた天井−6.5〜−6・−2〜−1.5km/h の行）。モードが重複していれば、
+    LLM が遅延回復を重んじて評価した場合の値も比べる（v7 と同じ考え方）。
+    """
+    import rule_reward_ymulti as rr_new
+    rr_old = _frozen("rule_reward_ymulti_v8", "rule_reward_ymulti_backup_20261021_before_v9.py")
+    run = (_num(d, "is_dwelling").fillna(0) < 0.5).values
+    band = []
+    for i, r in enumerate(d.to_dict("records")):
+        if not run[i]:
+            band.append(False)
+            continue
+        modes = [m[0] for m in rf.active_modes(r)]
+        if "delay_recovery" not in modes:
+            band.append(False)
+            continue
+        dv = abs(rr_old.evaluate(dict(r), mode=modes[0]) - rr_new.evaluate(dict(r), mode=modes[0]))
+        dv = max(dv, abs(rr_old.evaluate(dict(r), mode="delay_recovery") - rr_new.evaluate(dict(r), mode="delay_recovery")))
+        band.append(dv >= V9_VALUE_TOL)
+    return {"遅延回復の維持帯（ぎりぎりまで加速・5km/h落ちたら再力行）": pd.Series(band, index=d.index)}
+
+
+def changed_in_v9(d):
+    """v9 で基準が変わった行（changed_in_v9_parts の和）。"""
+    m = pd.Series(False, index=d.index)
+    for part in changed_in_v9_parts(d).values():
+        m |= part.fillna(False)
+    return m
+
+
+V10_VALUE_TOL = 0.15    # A案の前後の特徴量でルール報酬の値がこれ以上動いた行を「基準が変わった」とする
+
+
+def v10_clear(r):
+    """A案（2026-10-22）の先行クリア残時間を、評価済みの行の値から求め直す（変わらなければ None）。
+
+    環境 `environment_ymulti.forward_clear_remaining_time` と同じ式: 先行が次駅に着いて標準停車30秒を過ぎてもまだ止まっていれば、
+    見込み（標準停車・前駅の遅れが30秒以上なら45秒・指令の停車時間）を超えた分と同じくらいはまだ止まる（最低15秒）。
+    以前は「超過＋15秒」（見込みの残りと15秒の大きい方）で、標準停車がちょうど終わる歩は0だった。
+    """
+    if str(r.get("forward_departed_next") or "") != "未発車":
+        return None
+    elapsed = float(r.get("forward_dwell_elapsed") or 0.0)
+    if elapsed < CFG.STD_DWELL:
+        return None
+    old = float(r.get("forward_clear_remaining_time") or 0.0)
+    base = 45.0 if float(r.get("forward_train_delay") or 0.0) >= 30.0 else CFG.STD_DWELL
+    if float(r.get("dispatch_station_ahead") or -1.0) == 1.0 and float(r.get("dispatch_expected_dwell") or 0.0) > 0.0:
+        base = max(base, float(r.get("dispatch_expected_dwell")))
+    new = max(base - elapsed, CFG.expected_remaining_overstay(max(elapsed - base, 0.0)))
+    return new if new > old + 0.5 else None
+
+
+def v10_row(r):
+    """A案の先行クリア残時間で、行の目標速度・現示回避速度を求め直した行（変わらなければ None）。環境の _build_raw_state と同じ式。"""
+    import required_speed_ymulti as rsm
+    new = v10_clear(r)
+    if new is None:
+        return None
+    q = dict(r)
+    pos = float(q["position"])
+    arr = pos + float(q["dist_to_next_station"]) / 1000.0
+    limit = float(q["speed_limit"])
+    rem = float(q["time_to_next_station"])
+    if float(q.get("is_dwelling") or 0.0) >= 0.5:
+        v, rem = 0.0, max(rem, 0.0)
+    else:
+        v = float(q["current_speed"])
+    q["forward_clear_remaining_time"] = new
+    q["target_speed_no_stop"] = rsm.calculate_no_stop_target_speed(v, pos, arr, rem, new, limit)
+    q["signal_free_speed"] = rsm.signal_free_speed(pos, v, arr, new, limit)
+    return q
+
+
+def changed_in_v10_parts(d):
+    """v10 で基準が変わった行を、理由ごとのマスクで返す（{理由: マスク}）。
+
+    A案（先行クリア残時間の見込み方）で値が変わる行のうち、変える前と後の値（クリア残・目標速度・現示回避速度）で
+    ルール報酬が V10_VALUE_TOL 以上動く行か、成立するモード（先頭）が変わる行。規則は変えていない。
+    """
+    import rule_reward_ymulti as rr
+    need = {"forward_departed_next", "forward_dwell_elapsed", "position", "dist_to_next_station", "speed_limit", "time_to_next_station"}
+    if not need.issubset(d.columns):
+        return {"先行の停車の延長の見込み（A案）": pd.Series(False, index=d.index)}
+    out = []
+    for r in d.to_dict("records"):
+        try:
+            q = v10_row(r)
+        except Exception:
+            q = None
+        if q is None:
+            out.append(False)
+            continue
+        m_old, m_new = rf.decide_mode(r), rf.decide_mode(q)
+        dv = abs(rr.evaluate(dict(r), mode=m_old) - rr.evaluate(dict(q), mode=m_new))
+        out.append(bool(dv >= V10_VALUE_TOL or m_old != m_new))
+    return {"先行の停車の延長の見込み（A案）": pd.Series(out, index=d.index)}
+
+
+def changed_in_v10(d):
+    """v10 で基準が変わった行（changed_in_v10_parts の和）。"""
+    m = pd.Series(False, index=d.index)
+    for part in changed_in_v10_parts(d).values():
+        m |= part.fillna(False)
+    return m
+
+
+V11_VALUE_TOL = 0.15    # v10 と v11 のルール報酬の値がこれ以上動いた行を「基準が変わった」とする
+
+
+def changed_in_v11_parts(d):
+    """v11 で基準が変わった行を、理由ごとのマスクで返す（{理由: マスク}）。
+
+    v10 と v11 のルール報酬（v10 側は控えのファイルをそのまま読む）で値が V11_VALUE_TOL 以上動く行を、局面で分ける:
+    走行中の先行の停車延長（惰行・這って近づく）／先行が停車を延ばしたあと発車した直後（LLM が判断する局面）／駅停車中の指令で待つ。
+    """
+    import rule_reward_ymulti as rr_new
+    rr_old = _frozen("rule_reward_ymulti_v10", "rule_reward_ymulti_backup_20261022_before_v11.py")
+    crawl, after, hold = [], [], []
+    for r in d.to_dict("records"):
+        try:
+            m = rf.decide_mode(r)
+            dv = abs(rr_old.evaluate(dict(r), mode=m) - rr_new.evaluate(dict(r), mode=m))
+        except Exception:
+            dv = 0.0
+        big = dv >= V11_VALUE_TOL
+        crawl.append(big and rr_new.overstay_crawl_case(r) is not None)
+        after.append(big and rr_new.after_overstay_departure(r))
+        hold.append(big and rr_new.dispatch_hold_waiting(r))
+    return {"先行の停車延長中の惰行・這って近づく運転": pd.Series(crawl, index=d.index),
+            "先行が停車を延ばしたあと発車した直後": pd.Series(after, index=d.index),
+            "指令で長く止まる先行の運転再開まで駅で待つ": pd.Series(hold, index=d.index)}
+
+
+def changed_in_v11(d):
+    """v11 で基準が変わった行（changed_in_v11_parts の和）。"""
+    m = pd.Series(False, index=d.index)
+    for part in changed_in_v11_parts(d).values():
+        m |= part.fillna(False)
+    return m
+
+
+V12_VALUE_TOL = 0.15    # v11 と v12 のルール報酬の値がこれ以上動いた行を「基準が変わった」とする
+
+
+def changed_in_v12_parts(d):
+    """v12 で基準が変わった行を、理由ごとのマスクで返す（{理由: マスク}）。
+
+    【2026-10-23 v12・利用者の判断】後続列車がいて遅延回復が成立している行では、後続のことを考えて遅れを取り戻す必要があるかを
+    LLM が判断する（不要なら通常運転）。v11 と v12 のルール報酬（下書き: 遅れをすべて取り戻したときの乖離の見込みが −45 秒より負なら
+    通常運転）で値が V12_VALUE_TOL 以上動く行。エピソードが失敗で終わる行は v12 から評価するので、それより前の行には無い。
+    v11 側は控えのファイル（rule_reward_ymulti_backup_20261023_before_v12.py）を読む。
+    """
+    import rule_reward_ymulti as rr_new
+    rr_old = _frozen("rule_reward_ymulti_v11", "rule_reward_ymulti_backup_20261023_before_v12.py")
+    out = []
+    for r in d.to_dict("records"):
+        try:
+            if not rr_new.backward_recovery_choice(r):
+                out.append(False)
+                continue
+            m = rf.decide_mode(r)
+            dv = abs(rr_old.evaluate(dict(r), mode=m) - rr_new.evaluate(dict(r), mode=m))
+        except Exception:
+            dv = 0.0
+        out.append(bool(dv >= V12_VALUE_TOL))
+    return {"後続列車がいるときの遅延回復の選択": pd.Series(out, index=d.index)}
+
+
+def changed_in_v12(d):
+    """v12 で基準が変わった行（changed_in_v12_parts の和）。"""
+    m = pd.Series(False, index=d.index)
+    for part in changed_in_v12_parts(d).values():
+        m |= part.fillna(False)
+    return m
+
+
+CHANGES = [("v3", changed_in_v3), ("v4", changed_in_v4), ("v5", changed_in_v5), ("v6", changed_in_v6),
+           ("v7", changed_in_v7), ("v8", changed_in_v8), ("v9", changed_in_v9), ("v10", changed_in_v10),
+           ("v11", changed_in_v11), ("v12", changed_in_v12)]
+
+
+def outdated_mask(d, gen):
+    """世代 gen で評価された行のうち、その後の修正で基準が変わった行。"""
+    m = pd.Series(False, index=d.index)
+    for v, fn in CHANGES:
+        if ORDER[v] > ORDER[gen]:
+            m |= fn(d)
+    return m

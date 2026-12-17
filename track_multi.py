@@ -45,10 +45,18 @@ class TrackMulti:
 
         # ---- 駅 ----
         st = _read_csv(os.path.join(d, self.cfg["station_csv"]))
+        # 停車時間の列は stay_time（旧）か stay_a_time（2026-10-24 の東西線。各駅の標準的な停車時間）
+        stay_col = "stay_a_time" if "stay_a_time" in st.columns else "stay_time"
         raw = [{"name": str(st["name"][i]),
                 "km": float(st["position"][i]),
-                "stay_time": float(st["stay_time"][i]),
+                "stay_time": float(st[stay_col][i]),
                 "running_time": float(st["rt"][i])} for i in range(len(st))]
+        # 駅のキロ程の読み替え（line_config の station_fix: {駅名: [CSVの値, 読み替える値]}。CSV がその値のときだけ）
+        for s in raw:
+            fix = self.cfg.get("station_fix", {}).get(s["name"])
+            if fix and abs(s["km"] - float(fix[0])) < 1e-9:
+                print(f"[{line_name}] 注意: {s['name']} のキロ程 {fix[0]} を {fix[1]} に読み替えます（line_config の station_fix）")
+                s["km"] = float(fix[1])
         # 起点＝進行方向の最初の駅（CSVの並び順が進行方向であることを前提とする）
         self.origin_km = raw[0]["km"]
         self.stations = []
@@ -168,6 +176,16 @@ class TrackMulti:
             out.append({"start": pos, "distance": nxt - pos, "speed_limit": lim})
             pos = nxt
         return out
+
+    def get_front_sections(self, start, end):
+        """【2026-12-12】track.Track.get_front_sections と同じ形（距離[km]と制限速度の並び）で返す。
+        apex_ymulti.run_test_cases と runcurve_plot_ymulti が運転曲線の制限速度の階段線を描くときに呼ぶ。
+        東西線（YMULTI_ROUTE=tozai）の列車はこの TrackMulti を持つので、これが無いとテストの図で落ちていた
+        （12/11 の東西線の M2 が 200 サイクルで止まった原因）。山形は track.Track を使うので関係しない。"""
+        if end <= start:
+            return []
+        return [{"distance": s["distance"], "speed_limit": s["speed_limit"]}
+                for s in self.limit_sections(start, end)]
 
     def next_limit_drop(self, x, ahead_km=1.0):
         """x から前方 ahead_km 以内で**現示が下がる**最初の地点。

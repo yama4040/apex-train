@@ -1,0 +1,13 @@
+{
+  "name": "東西線の評価用データ 9回目（t33）の本評価",
+  "line": "tozai",
+  "route": "tozai",
+  "in_dir": "評価用csv_Tozai_ymulti_9回目",
+  "out_dir": "評価済ログ_Tozai_ymulti_9回目",
+  "workers": 3,
+  "expect_prompt": "t33",
+  "cwd": "/home/haru1/apex-train",
+  "env": {},
+  "args": [],
+  "結果": "完了 864/864"
+}

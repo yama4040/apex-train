@@ -1,5 +1,9 @@
-name,position,stay_time,rt
-toyocho,16.0118,0,80
-kiba,15.0473,0,85
-monzennakacho,13.9893,0,140
-kayabacho,12.1875,0,60
+name,position,stay_a_time,rt
+toyocho,16.0118,30,80
+kiba,15.0473,25,85
+monzennakacho,13.9893,25,140
+kayabacho,12.1875,25,60
+nihonbashi,11.6565,25,70
+ootemachi,10.9197,25,105
+takebashi,9.8658,30,100
+kudanshita,8.9146,30,75

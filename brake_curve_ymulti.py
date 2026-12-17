@@ -140,3 +140,31 @@ if __name__ == "__main__":
             x = bc.brake_start_position(v)
             d_flat = rs.brake_stop_distance_m(v, lk.grade(x) + lk.curve(x))
             print(f"  {v:3d} km/h → {d:7.2f} m （一定勾配近似 {d_flat:7.2f} m / 差 {d-d_flat:+6.2f} m）")
+
+
+# =============================================================================
+# 【2026-11-20】東西線（config_ymulti.LINE == "tozai"）は、線路の参照と駅の制動曲線を東西線版にする
+# （required_speed_tozai・track_multi。内部の座標〔東陽町＝0km〕・ATC 現示を制限速度・曲線抵抗なし）
+# =============================================================================
+import config_ymulti as _CFG_LINE
+if _CFG_LINE.LINE == "tozai":
+    import required_speed_tozai as _RT
+
+    class _TozaiLookup:
+        """山形の TrackLookup と同じ使い方（grade・curve・speed_limit）。制限速度は ATC 現示（先頭位置）。曲線のデータは無いので0。"""
+
+        def grade(self, position):
+            return float(_RT.grade_at(position))
+
+        def curve(self, position):
+            return 0.0
+
+        def speed_limit(self, position):
+            return float(_RT.speed_limit_at(position))
+
+    _TOZAI_LOOKUP = _TozaiLookup()
+
+    def get_lookup():                       # noqa: F811
+        return _TOZAI_LOOKUP
+
+    get_brake_curve = _RT.get_brake_curve   # noqa: F811

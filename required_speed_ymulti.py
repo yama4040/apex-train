@@ -275,6 +275,114 @@ def calculate_no_stop_target_speed(current_speed, position, stop_position, time_
 
 
 # =============================================================================
+# 現示回避速度（駅間停車防止モードの基準）
+# =============================================================================
+# 先行が発車したあとの加速の近似[km/h/s]と頭打ち速度[km/h]。
+# 先行の運動を厳密に積分すると毎ステップのコストが跳ねるため、一次近似で足りる
+# （先行が離れ始めれば現示はすぐ開くので、細部は結果に効かない）。
+FWD_DEPART_ACCEL = 0.7
+FWD_DEPART_VMAX = 65.0
+SIGNAL_SIM_DT = 3.0          # 現示回避の判定に使う刻み[s]（粗くても順位は変わらない）
+SIGNAL_BISECT_ITERS = 10     # 70km/h ÷ 2^10 = 0.07 km/h の分解能
+SIGNAL_HORIZON_MARGIN_S = 90.0   # 先行クリアからこの秒数まで見れば十分
+
+
+def _forward_position_at(t, stop_position, clear_remaining):
+    """時刻 t[s] における先行の位置[km]。clear_remaining までは駅に停車。"""
+    if t <= clear_remaining:
+        return stop_position
+    d = t - clear_remaining
+    t_full = FWD_DEPART_VMAX / FWD_DEPART_ACCEL
+    if d <= t_full:
+        km = (FWD_DEPART_ACCEL * d * d / 2.0) / 3600.0
+    else:
+        km = (FWD_DEPART_VMAX * t_full / 2.0 + FWD_DEPART_VMAX * (d - t_full)) / 3600.0
+    return stop_position + km
+
+
+def _runs_clear_of_signal(v_cruise, position, speed, stop_position, clear_remaining,
+                          speed_limit, dt=SIGNAL_SIM_DT):
+    """v_cruise で走ったとき、**一度も信号現示に当たらずに駅へ着けるか**。
+
+    先行は `clear_remaining` 後に発車して離れていく（現示は更新される）。
+    """
+    bc = get_brake_curve(stop_position)
+    v, x, t = max(0.0, speed), position, 0.0
+    # 地平は「先行がクリアして現示が開くまで」＋余裕。そこまで当たらなければ
+    # 以降は先行が離れ続けるので当たらない（駅到着までの残りは制動曲線が支配する）。
+    horizon = clear_remaining + SIGNAL_HORIZON_MARGIN_S
+    while t < horizon:
+        if x >= stop_position:
+            return True
+        fp = _forward_position_at(t, stop_position, clear_remaining)
+        sig = cbtc_signal_speed(x, fp, speed_limit)
+        if v > sig + 0.5:
+            return False                      # 現示に当たった
+        if v >= bc.speed_at(x):
+            a = brake_accel(x, v)             # 駅に向けた制動
+        elif v < v_cruise - 1.0:
+            a = power_accel(x, v)
+        else:
+            a = coast_accel(x, v)
+        v_new = max(0.0, v + a * dt)
+        x += ((v + v_new) / 2.0 / 3600.0) * dt
+        v = v_new
+        t += dt
+        if v <= 0.05 and x < stop_position - 0.001:
+            return False                      # 駅間停車
+    return True                               # 現示が開くまで当たらなかった
+
+
+# 現示回避速度のキャッシュ。駅手前では 0.1 秒刻みで呼ばれるが、
+# 位置 20m・速度 2km/h・クリア残 5秒 の粒度で足りる（それ以下の差では答えが変わらない）。
+_SFS_CACHE = {}
+_SFS_CACHE_MAX = 20000
+
+
+def signal_free_speed(position, speed, stop_position, clear_remaining, speed_limit,
+                      iters=SIGNAL_BISECT_ITERS):
+    """**先行が発車することを前提に、信号現示に一度も当たらない最速の巡航速度**[km/h]。
+
+    回避できる速度が存在しなければ `None`（＝走っても必ず当たる。駅に留まるべき局面）。
+
+    【なぜ `calculate_no_stop_target_speed` ではないのか】
+    あちらは**駅への到着時刻**を `max(定刻, クリア残+15秒)` に合わせる計算で、
+    接近の途中で現示に当たるかを見ていない。実測で、先行クリア残が 60 秒を超えると
+    `target_speed_no_stop` で走ると**現示に当たる**（クリア残120秒では
+    本来 35km/h まで落とすべきところ 66.8km/h を返す）。
+
+    先行が塞いでいない（clear_remaining <= 0）なら制限速度をそのまま返す。
+    """
+    if clear_remaining <= 0.0:
+        return speed_limit
+    if stop_position - position <= 0.0:
+        return speed_limit
+    # 位置は 20m 刻み（1m 刻みにすると 0.1 秒刻みの呼び出しで毎回ミスする）
+    key = (round(position / 0.02), round(speed / 2.0), round(clear_remaining / 5.0),
+           round(stop_position, 4), round(speed_limit, 1))
+    hit = _SFS_CACHE.get(key)
+    if hit is not None:
+        return hit[0]
+    # 制限速度でも当たらないなら、それが答え（探索を省く）
+    if _runs_clear_of_signal(speed_limit, position, speed, stop_position,
+                             clear_remaining, speed_limit):
+        best = speed_limit
+    else:
+        lo, hi, best = 0.0, speed_limit, None
+        for _ in range(iters):
+            mid = (lo + hi) / 2.0
+            if _runs_clear_of_signal(mid, position, speed, stop_position,
+                                     clear_remaining, speed_limit):
+                best, lo = mid, mid
+            else:
+                hi = mid
+    if len(_SFS_CACHE) > _SFS_CACHE_MAX:
+        _SFS_CACHE.clear()
+    _SFS_CACHE[key] = (best,)
+    return best
+
+
+# =============================================================================
 # 駅停車中の発車判断に使う指標
 # =============================================================================
 def time_to_stop_limit(position, stop_position, forward_position_at_stop=None,
@@ -346,3 +454,17 @@ if __name__ == "__main__":
     for _ in range(100):
         calculate_required_speed(45.0, pos[1] + 0.3, pos[2], 80.0, 70.0)
     print(f"\ncalculate_required_speed: {(_time.perf_counter()-t0)/100*1000:.2f} ms/回")
+
+
+# =============================================================================
+# 【2026-11-20】東西線（CFG.LINE == "tozai"）は、同じ名前・同じ引数の関数を required_speed_tozai（15000系・ATC 現示の先読みの線・
+# 停止限界250m・内部の座標）から使う。山形の関数を東西線版で上書きする（モジュール〔CFG など〕は上書きしない）
+# =============================================================================
+if CFG.LINE == "tozai":
+    import types as _types
+    import required_speed_tozai as _RT
+    for _name in dir(_RT):
+        _obj = getattr(_RT, _name)
+        if _name.startswith("__") or isinstance(_obj, _types.ModuleType) or _name in ("CFG", "LC"):
+            continue
+        globals()[_name] = _obj

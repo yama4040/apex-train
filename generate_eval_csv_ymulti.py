@@ -199,13 +199,14 @@ RUNNING_POLICIES = {
 def dwell_action(env, kind):
     """駅停車中の行動。kind ごとに発車タイミングを変える。"""
     e = env.dwell_elapsed + CFG.DWELL_TIME_STEP
+    std = CFG.std_dwell(getattr(env, "dwell_station_index", None))     # 【2026-11-20 東西線】駅ごとの標準停車（山形は30秒で今までと同じ）
     if kind == "on_time":                 # 標準停車で発車
-        return ACC if e >= CFG.STD_DWELL else BRK
+        return ACC if e >= std else BRK
     if kind == "wait_for_forward":        # 先行がクリアするまで待って発車（塞ぎ・指令時の正例）
         raw = getattr(env, "last_raw_state", None)
         clear = raw["forward_clear_remaining_time"] if raw else 0.0
         reach = raw["time_to_stop_limit"] if raw else 0.0
-        if e < CFG.STD_DWELL:
+        if e < std:
             return BRK
         return BRK if clear > reach else ACC
     if kind == "hold_60":                 # 理由の有無によらず60秒待つ
@@ -214,7 +215,7 @@ def dwell_action(env, kind):
         return ACC if e >= 120.0 else BRK
     if kind == "hold_200":
         return ACC if e >= 200.0 else BRK
-    return ACC if e >= CFG.STD_DWELL else BRK
+    return ACC if e >= std else BRK
 
 
 DWELL_KINDS = ["on_time", "wait_for_forward", "hold_60", "hold_120", "hold_200"]
@@ -247,6 +248,19 @@ def build_scenarios():
                     # 当該駅が白兎なら羽前成田に留まる判断が要るので起点駅から停車で始める
                     kw["start_dwell"] = True
                 sc.append((f"disp_{dtype}_st{station}_hw{int(hw)}", kw))
+
+    # ---- 後続列車のシナリオ（間隔調整・駅停車中の発車判断に必要） ----
+    # 後続の遅延は **あやめ公園発車時点の遅延**としてしか表現できない（シミュレーション上の制約）。
+    # 0秒＝定時（標準表の基準・乖離ほぼ0）／120秒＝1本分の遅れ／360秒＝大幅遅延。
+    for bd in (0.0, 120.0, 360.0):
+        for coast, b, c in ((65, 30, 30), (65, 30, 180), (50, 30, 30), (65, 60, 60)):
+            sc.append((f"bw{int(bd)}_v{coast}_b{b}_c{c}",
+                       {"f_train_csv": CFG.f_train_csv(coast, b, c), "headway": 120.0,
+                        "backward_delay": bd}))
+        # 後続がいる状態での駅停車判断（先行が長く塞ぐ＋後続が接近／遠い）
+        sc.append((f"bw{int(bd)}_hold", 
+                   {"f_train_csv": CFG.f_train_csv(65, 300, 30), "headway": 120.0,
+                    "backward_delay": bd, "start_dwell": True}))
     return sc
 
 
@@ -364,7 +378,12 @@ def main(argv=None):
         for kind in ("hold_60", "hold_120", "hold_200"):
             jobs.append(("std", RUNNING_POLICIES["std"][0], {}, kind, sname, kw))
 
-    keep_running = max(6, int(a.rows * 0.72 / max(1, len(jobs))))
+    # 走行行の間引き幅。**下限を12に上げてある**（2026-09-29）。
+    # シナリオが33→68種に増えてエピソード数が倍になったため、旧下限6では
+    # 1エピソードあたり 走行6行 / 停車5.4行 となり**停車中が全体の44.6%**を占めた。
+    # 停車判断は `generate_eval_csv_dwell_ymulti.py` が別途網羅するので、
+    # こちらは走行中（間隔調整・駅間停車防止が効く局面）を厚くする。
+    keep_running = max(12, int(a.rows * 0.72 / max(1, len(jobs))))
     print(f"=== LLM評価用CSVの生成 ===")
     print(f"  方策 {len(RUNNING_POLICIES)} 種 × シナリオ {len(scenarios)} 種 → {len(jobs)} エピソード")
     print(f"  1エピソードあたり 走行 {keep_running} 行 / 停車中 {DWELL_KEEP_MIN}〜{DWELL_KEEP_MAX} 行 を目安に間引き")

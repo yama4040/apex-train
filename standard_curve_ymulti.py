@@ -127,13 +127,21 @@ class VStdTable:
                 raise FileNotFoundError(
                     f"標準運転曲線の表が見つかりません: {path}\n"
                     f"  先に `python standard_curve_ymulti.py` を実行してください。")
-            xs, vs, ts = [], [], []
+            xs, vs, ts, ns = [], [], [], []
             with open(path, "r", encoding="utf-8") as f:
                 for row in csv.DictReader(f):
                     xs.append(float(row["position"]))
                     vs.append(float(row["v_std"]))
                     ts.append(float(row["t_std"]))
-            self.sections.append({"x": xs, "v": vs, "t": ts})
+                    if row.get("notch"):
+                        ns.append(row["notch"])      # 【2026-11-20 東西線】その地点の標準運転曲線のノッチ（P1・C・B1）。山形の表には無い
+            sec = {"x": xs, "v": vs, "t": ts}
+            if ns and len(ns) == len(xs):
+                sec["n"] = ns
+                # 最初の力行（発車からの加速）が終わる位置
+                k = next((i for i in range(1, len(ns)) if ns[i] != ns[0]), len(ns) - 1)
+                sec["accel_end"] = xs[k]
+            self.sections.append(sec)
 
     def _lookup(self, section, position, key):
         s = self.sections[section]
@@ -155,6 +163,25 @@ class VStdTable:
     def t_std(self, section, position):
         """区間 section の位置 position[km] における標準運転曲線の経過時刻[s]（区間発車からの秒数）"""
         return self._lookup(section, position, "t")
+
+    # ---- 【2026-11-20 東西線】標準運転曲線のノッチ（表に notch の列があるときだけ。山形の表には無い） ----
+    NOTCH_JA = {"P1": "力行", "C": "惰行", "B1": "制動"}
+
+    def notch(self, section, position):
+        """その地点で標準運転曲線が使っているノッチ（"P1"・"C"・"B1"）。表に notch の列が無ければ例外"""
+        s = self.sections[section]
+        if "n" not in s:
+            raise KeyError("この標準運転曲線の表にはノッチの列がありません（東西線の表だけが持つ）")
+        i = bisect_right(s["x"], position) - 1
+        return s["n"][min(max(i, 0), len(s["n"]) - 1)]
+
+    def notch_ja(self, section, position):
+        """notch() を「力行・惰行・制動」で返す"""
+        return self.NOTCH_JA[self.notch(section, position)]
+
+    def accel_end(self, section):
+        """標準運転曲線が区間の発車から最初に力行をやめる位置[km]（表に notch の列があるときだけ）"""
+        return self.sections[section]["accel_end"]
 
 
 # =============================================================================

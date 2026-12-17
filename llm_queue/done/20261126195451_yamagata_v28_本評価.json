@@ -1,0 +1,13 @@
+{
+  "name": "山形 v28 本評価（駅で間隔をそろえる 318行・基準変更の評価し直し 84行）",
+  "line": "yamagata",
+  "route": "ext5",
+  "in_dir": "/home/haru1/apex-train/評価用csv_Yamagata_v28",
+  "out_dir": "/home/haru1/apex-train/評価済ログ_Yamagata_v28",
+  "workers": 3,
+  "expect_prompt": "v28",
+  "cwd": "/home/haru1/apex-train/v28_staging",
+  "env": {},
+  "args": [],
+  "結果": "完了 402/402"
+}

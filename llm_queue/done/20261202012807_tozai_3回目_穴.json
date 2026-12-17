@@ -1,0 +1,13 @@
+{
+  "name": "東西線の穴を埋める評価（3回目・報酬NN と規則の食い違い 240状態・634行）",
+  "line": "tozai",
+  "route": "tozai",
+  "in_dir": "評価用csv_Tozai_ymulti_3回目_穴",
+  "out_dir": "評価済ログ_Tozai_ymulti_3回目_穴",
+  "workers": 3,
+  "expect_prompt": "t27",
+  "cwd": "/home/haru1/apex-train",
+  "env": {},
+  "args": [],
+  "結果": "完了 634/634"
+}

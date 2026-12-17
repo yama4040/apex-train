@@ -1,0 +1,13 @@
+{
+  "name": "東西線 t29 本評価（4回目・基準変更の評価し直し179・マルチの状態1,146・単独の穴538 ＝ 1,863行）",
+  "line": "tozai",
+  "route": "tozai",
+  "in_dir": "評価用csv_Tozai_ymulti_4回目",
+  "out_dir": "評価済ログ_Tozai_ymulti_4回目",
+  "workers": 3,
+  "expect_prompt": "t29",
+  "cwd": "/home/haru1/apex-train",
+  "env": {},
+  "args": [],
+  "結果": "完了 1863/1863"
+}

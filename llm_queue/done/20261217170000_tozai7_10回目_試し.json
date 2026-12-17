@@ -1,0 +1,15 @@
+{
+  "name": "東西線 7時台の評価用データ 10回目（t34・一つの DQN で7時台も学ぶため）の試し",
+  "line": "tozai",
+  "route": "tozai",
+  "in_dir": "評価用csv_Tozai7_ymulti_10回目_試し",
+  "out_dir": "評価済ログ_Tozai7_ymulti_10回目_試し",
+  "workers": 3,
+  "expect_prompt": "t34",
+  "cwd": "/home/haru1/apex-train",
+  "env": {
+    "YMULTI_TOZAI_TT": "7"
+  },
+  "args": [],
+  "結果": "完了 26/26"
+}

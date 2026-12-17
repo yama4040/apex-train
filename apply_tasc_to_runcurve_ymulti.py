@@ -161,6 +161,7 @@ def find_splice_index(env, tr, i0, i1, bc, station, back_m=EXTEND_BACK_M):
       2. **extend** … パターンに一度も届かない（早く減速しすぎた）場合は、
          駅から `back_m` 以内で**最後の速度ピーク**（そこから駅まで速度が二度と上回らない点）
          まで遡る。ここから先はDQNが自力で停止制御をしていた区間なので、TASCに委ねる。
+         その時点で駅がまだ停止目標でなければ（先行が次駅に在線）、そのあと駅が停止目標になった最初の点から引き継ぐ（2026-10-16）。
 
     いずれも「駅が停止目標になっている」時刻に限る（先行が次駅に居座っている間は引き継がない）。
     """
@@ -185,6 +186,12 @@ def find_splice_index(env, tr, i0, i1, bc, station, back_m=EXTEND_BACK_M):
                 peak = i
         if station_is_binding(env, times[peak], station):
             return peak, "extend"
+        # 【2026-10-16】速度の山の時点ではまだ先行が次駅にいて（停止限界が駅の手前）、そのあと先行が出て駅が止まる目標に
+        # なったなら、その最初の点から引き継ぐ。以前はここで引き継がず、DQN が早めに制動して止まった停止がそのまま残っていた
+        # （ざっくり停止の検証で、制動の開始点を補正しない場合に駅への接近76回のうち51回）
+        for i in cand:
+            if i > peak and station_is_binding(env, times[i], station):
+                return i, "extend"
     return None, "skip"
 
 
@@ -325,10 +332,11 @@ class RowWriter:
         env.train.set_states(speed, position)
         env._sync_forward(0.0)
         action_enum = Actions(notch)
+        # 【2026-10-09】ノッチの履歴は状態を記録する前に更新する（environment_ymulti の修正と同じ順番）
+        env._update_notch_history(action_enum, dt)
         raw = env._build_raw_state(action_enum)
         raw["mode"] = mode = rf.decide_mode(raw)
         self._last_mode = mode
-        env._update_notch_history(action_enum, dt)
 
         self._last_delay = float(raw.get("total_delay") or 0.0)
         self.curve["t"].append(t); self.curve["p"].append(position)
@@ -479,7 +487,9 @@ def build_footer(w, events, meta):
 # =====================================================================================
 def build_env(meta):
     """meta.json の kw でテストケースを再現した環境を返す（報酬NNは読まない）。"""
-    env = EnvironmentYMulti(load_reward_predictor=False, reward_mode="rule")
+    # 停止のモード（2026-10-16〜の記録にある。無ければ従来の precise）。ざっくり停止の走行は駅手前も1.0秒刻み
+    env = EnvironmentYMulti(load_reward_predictor=False, reward_mode="rule",
+                            stop_mode=meta.get("stop_mode", "precise"))
     kw = dict(meta.get("kw") or {})
     env.reset(**kw)
     return env
@@ -609,13 +619,15 @@ def process_case(csv_path, run_dir, out_dir, quiet=False, back_m=EXTEND_BACK_M):
     stop_txt = "-" if err is None else \
         f"{err:+.2f}m" + ("" if dqn_err is None else f"（DQN {dqn_err:+.2f}m）")
     title = f"[TASC] {meta.get('desc', base)} / {when} / 停止誤差 {stop_txt}"
+    # グラフ下部に書くテストケースの説明（2026-10-29 利用者の依頼）
+    caption = (rcp.case_caption(meta.get("case", ci), meta["desc"], meta.get("kw")) if meta.get("desc") else None)
 
     rcp.plot_run_curve(os.path.join(out_dir, f"{base}_tasc.png"),
                        w.curve["p"], w.curve["v"],
-                       rcp.display_modes(w.curve["mode"], w.curve["delay"]),
+                       w.curve["mode"],     # 実際に適用されたモードで塗る（2026-10-13）
                        station_positions, secs, title,
                        compare=(tr["position"], tr["speed"]), compare_label="上書き前（DQN）",
-                       footer=build_footer(w, events, meta))
+                       footer=build_footer(w, events, meta), caption=caption)
     f_times, f_positions = [], []
     if env.fowerd_train_controls:
         for t in w.curve["t"]:
@@ -623,7 +635,7 @@ def process_case(csv_path, run_dir, out_dir, quiet=False, back_m=EXTEND_BACK_M):
             f_times.append(t); f_positions.append(env.fowerd_train.position)
     rcp.plot_diagram(os.path.join(out_dir, f"{base}_tasc_diagram.png"),
                      w.curve["t"], w.curve["p"], station_positions, title,
-                     f_times or None, f_positions or None)
+                     f_times or None, f_positions or None, caption=caption)
 
     tot_nc, dqn_nc, tasc_nc = _notch_changes(w.series)
     info = {"case": ci, "desc": meta.get("desc", ""), "goal": goal,

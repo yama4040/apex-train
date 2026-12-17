@@ -1,0 +1,13 @@
+{
+  "name": "東西線 報酬NN の穴の本評価（6回目・選び直し: 帯の中で延びを観測したあと・v13・H2 の境目を外した 325状態・904行）",
+  "line": "tozai",
+  "route": "tozai",
+  "in_dir": "評価用csv_Tozai_ymulti_6回目",
+  "out_dir": "評価済ログ_Tozai_ymulti_6回目",
+  "workers": 3,
+  "expect_prompt": "t30",
+  "cwd": "/home/haru1/apex-train",
+  "env": {},
+  "args": [],
+  "結果": "残り ? 行が評価できないまま終わった（失敗行は評価済ログの失敗行の CSV）"
+}

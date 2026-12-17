@@ -1,0 +1,13 @@
+{
+  "name": "M5_01 状況② の LLM の確かめ（分析用・学習には入れない・12行）",
+  "line": "yamagata",
+  "route": "ext5",
+  "in_dir": "/home/haru1/apex-train/data_ma_ymulti_ext5/20261205053722_split/分析_20261208_M5_28/LLM評価/入力_02_M5_01_状況②",
+  "out_dir": "/home/haru1/apex-train/data_ma_ymulti_ext5/20261205053722_split/分析_20261208_M5_28/LLM評価/出力_02_M5_01_状況②",
+  "workers": 3,
+  "expect_prompt": "v30",
+  "cwd": "/home/haru1/apex-train",
+  "env": {},
+  "args": [],
+  "結果": "完了 12/12"
+}

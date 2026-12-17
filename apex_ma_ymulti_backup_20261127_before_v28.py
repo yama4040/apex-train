@@ -1,0 +1,317 @@
+# -*- coding: utf-8 -*-
+"""
+複数列車の協調運転の**学習**（マルチエージェント化 M2・2026-11-16・利用者の依頼・`docs_マルチエージェント_設計.md` §8）。
+
+単独版の学習（`apex_ymulti_split.py`）の Learner・Tester・リプレイ・主ループをそのまま使い、**Actor だけ**を差し替える:
+
+  - エピソードの `--ma-prob`（既定0.7）は**マルチのエピソード**（`multi_train_sim_ymulti`。2〜4本・`ma_scenarios_ymulti.sample_train_episode`）、
+    残りは今までの単独のエピソード（`apex_ymulti_split.ActorSplit.rollout` そのもの）。
+  - マルチのエピソードの各列車の運転者は、DQN（共有の Q網・ε探索）`1 − rule − ato`・ルール貪欲（お手本）`--ma-rule-prob`（既定0.15）・
+    ATO（相手の多様化。遷移は記録しない）`--ma-ato-prob`（既定0.15）。DQN とルール貪欲の列車の遷移を、列車ごとに今の n ステップ
+    （停車5・走行3）にして、同じ2つのリプレイ（走行用・停車用）に入れる。遷移の作り方（失敗の評価のまま留まったとみなす・
+    運転見合わせは打ち切り・停車の優先度の補正）は単独版と同じ（`episode_end_target`・停車の判断の窓）。
+  - Q網は走行用・停車用の2つを全列車で共有する（パラメータ共有）。観測は63次元のまま。
+  - `--init-run <run> --init-cycle <c>` で単独の重みから続ける（追加学習）。指定しなければ最初から（進め方は M1 を見て利用者が決める）。
+
+Tester は単独のテスト42ケースを今までどおり回し、重みを `<出力先>/<サイクル>.weights.h5`・`_dwell.weights.h5` に保存する。
+協調のテストは、その重みで `eval_ma_ymulti.py --dqn-run <出力先> --dqn-cycle <サイクル>` を回す（学習中でも CPU で回せる）。
+
+出力は `data_ma_ymulti/<日時>_split/`（`run_config.json` は単独版の設定、`ma_config.json` にマルチの設定）。
+
+【2026-11-25 利用者「5駅バージョンが完成したら…マルチバージョンの DQN を作成し学習を開始」・設計図 §18】`--route ext5` で5駅
+（羽前成田→白兎→蚕桑→鮎貝→四季の郷）。マルチのエピソードは `ma_scenarios_ymulti.sample_train_episode_ext5`（3〜5本）、単独のエピソードは
+5駅の学習の場面（apex_ymulti.sample_scenario）、テストは5駅の単独の75ケース（約12分なので既定の間隔は200サイクル）、報酬NN は
+reward_nn_ext5_ymulti、出力は `data_ma_ymulti_ext5/<日時>_split/`。路線は config_ymulti を読む前に決める（Ray のワーカーにも環境変数で渡る）。
+
+注意: 学習中はワーカーが1000サイクルごとに本体のモジュールを読み直す（単独版と同じ）。学習中は本体の山形のモジュール・報酬NN を変えないこと。
+GPU は単独版の学習と取り合う（同時に回すと両方遅くなる）。
+
+実行:
+  # 単独の重みから続ける（2026-11-18〜 本体 v24・報酬NN v24 種42 で学習した単独 DQN の 23,000 サイクル。学習率は1000サイクルかけて立ち上げる）
+  uv run python apex_ma_ymulti.py --init-run data_ymulti/20261117105142_split --init-cycle 23000
+  # 最初から
+  uv run python apex_ma_ymulti.py
+  # 【2026-11-25】5駅: 5駅の単独の DQN（42,800）から続ける
+  uv run python apex_ma_ymulti.py --route ext5 --init-run data_ymulti_ext5/20261123001506_split --init-cycle 42800
+  CUDA_VISIBLE_DEVICES="" nice -n 19 uv run python eval_ma_ymulti.py --route ext5 --dqn-run data_ma_ymulti_ext5/<run> --every 1000 --drivers ato rule dqn --no-fig
+  # 協調のテスト（学習中に別の端末で。CPU）。--every 1000 で保存された重みを1000サイクルおきに並べた推移（推移.csv・推移.png）
+  CUDA_VISIBLE_DEVICES="" nice -n 19 uv run python eval_ma_ymulti.py --dqn-run data_ma_ymulti/<run> --dqn-cycle <サイクル> --drivers ato rule dqn
+  CUDA_VISIBLE_DEVICES="" nice -n 19 uv run python eval_ma_ymulti.py --dqn-run data_ma_ymulti/<run> --every 1000 --drivers ato rule dqn --no-fig
+"""
+import os
+os.environ["RAY_ENABLE_UV_RUN_RUNTIME_ENV"] = "0"
+
+import sys
+
+
+def _pre_route():
+    """【2026-11-25】--route を config_ymulti を読む前に見て、環境変数 YMULTI_ROUTE にする（Ray のワーカーにも引き継がれる）。"""
+    for i, a in enumerate(sys.argv):
+        if a == "--route" and i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+        if a.startswith("--route="):
+            return a.split("=", 1)[1]
+    return None
+
+
+if _pre_route():
+    os.environ["YMULTI_ROUTE"] = _pre_route()
+import json
+import time
+import glob
+import argparse
+import datetime
+import threading
+
+import numpy as np
+import ray
+
+import apex_ymulti_split as S
+import config_ymulti as CFG
+import multi_train_sim_ymulti as MS
+import ma_scenarios_ymulti as MSC
+from actions import Actions
+
+OUT_DIR_NAME = "data_ma_ymulti" + CFG.ROUTE_SUFFIX      # 【2026-11-25】5駅は data_ma_ymulti_ext5
+_ActorBase = S.ActorSplit.__ray_metadata__.modified_class.__mro__[1]      # @ray.remote の前の ActorSplit
+_LearnerBase = S.LearnerSplit.__ray_metadata__.modified_class.__mro__[1]
+
+
+class _ATO:
+    name = "ato"
+    record = False
+
+    def __init__(self):
+        import ato_curve_ymulti as ATO
+        self._m = ATO
+        self.pol = ATO.ATOPolicy()
+
+    def reset(self):
+        self.pol.reset()
+
+    def act(self, env, u, sim):
+        return self._m.safe_action(env, self.pol.act(env))
+
+
+class _Rule:
+    name = "rule"
+    record = True
+
+    def reset(self):
+        pass
+
+    def act(self, env, u, sim):
+        return sim.rule_greedy(u)
+
+
+class _EpsDQN:
+    name = "dqn"
+    record = True
+
+    def __init__(self, actor):
+        self.actor = actor
+
+    def reset(self):
+        pass
+
+    def act(self, env, u, sim):
+        _idx, a = self.actor._choose(env.normalized_state, env.is_dwelling, env.forbidden_action)
+        return int(a)
+
+
+class ActorMA(_ActorBase):
+    """単独版の Actor に、マルチのエピソードを足したもの。"""
+    MA_PROB = 0.7
+    RULE_PROB = 0.15
+    ATO_PROB = 0.15
+    EST = "tstd"
+    HW_STD = None          # 【2026-11-26】列車間隔の乖離の標準（None＝路線の既定。5駅 "ma"・今の2区間 "single"）
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.sim = MS.MultiTrainSim(self.env.reward_predictor, est_method=self.EST, stop_mode=self.env.stop_mode,
+                                    record_trans=True, ato_factory=_ATO, hw_std=self.HW_STD)
+        self.sim.make_trans = self._make_trans
+        self.n_ma = 0
+
+    def _make_trans(self, u, env, pre, r, obs, done, was_dw):
+        g1 = self._ActorSplit__gamma
+        gamma = g1 ** (float(pre["dt"]) / self.time_step)
+        r_t, d_t = S.episode_end_target(env, r, done, gamma, g1, self.fail_absorb_s, self.fail_known)
+        if was_dw:
+            idx = S.to_dwell_index(env.executed_action)
+            corr = self.dwell_priority if pre["dw_el"] <= S.DWELL_DECISION_WINDOW else S.DWELL_TAIL_PRIORITY
+            if not env.is_dwelling:
+                corr = S.DWELL_DEPART_PRIORITY
+        else:
+            idx = int(env.executed_action)
+            corr = 0.5
+        return (pre["obs"], idx, r_t, obs, d_t, np.array(env.forbidden_action), gamma, corr, bool(was_dw),
+                bool(env.is_dwelling))
+
+    def _pick_driver(self):
+        x = self.rng.random()
+        if x < self.RULE_PROB:
+            return _Rule()
+        if x < self.RULE_PROB + self.ATO_PROB:
+            return _ATO()
+        return _EpsDQN(self)
+
+    def rollout(self, weights):
+        if self.rng.random() >= self.MA_PROB:
+            return super().rollout(weights)
+        run_w, dwell_w = weights
+        for v, w in zip(self.qrun.variables, run_w):
+            v.assign(w)
+        for v, w in zip(self.qdwell.variables, dwell_w):
+            v.assign(w)
+        scen = MSC.sample_train_episode(self.rng)
+        drivers = [self._pick_driver() for _ in scen["trains"]]
+        self.sim.setup(scen, drivers)
+        self.sim.run()
+        trans, rets, steps = [], [], 0
+        lives = [u for u in self.sim.units if isinstance(u, MS.LifeUnit)]
+        for u in lives:
+            if u.trans:
+                trans += S.to_nstep_split(u.trans, self.dwell_nstep, self.run_nstep)
+            steps += len(u.recs)
+            if u.recs:
+                rets.append(sum(r["r"] for r in u.recs))
+        self.n_ma += 1
+        info = {"pid": self.pid, "steps": steps, "reward": float(np.mean(rets)) if rets else 0.0, "start": "ma",
+                "goal": all(u.event("arr", MS.LAST) is not None for u in lives), "failed": any(u.fail for u in lives),
+                "reason": "；".join(f"{u.name}:{u.fail[1]}" for u in lives if u.fail), "snapshots": 0, "ontime": False,
+                "suspended": bool(self.sim.suspended), "demo": False, "demo_steps": 0, "ontime_trains": False,
+                "pre_snaps": 0, "long_snaps": 0, "ma_trains": len(lives), "ma_drivers": [d.name for d in drivers]}
+        if not trans:
+            return np.zeros(0, np.float32), [], np.zeros(0, np.float32), [], self.pid, info
+        td = self._td_errors(trans)
+        is_dw = np.array([t[8] for t in trans], dtype=bool)
+        tr_run = [t for t, d in zip(trans, is_dw) if not d]
+        tr_dw = [t for t, d in zip(trans, is_dw) if d]
+        return td[~is_dw], tr_run, td[is_dw], tr_dw, self.pid, info
+
+
+class LearnerMA(_LearnerBase):
+    """単独版の Learner。INIT_RUN があれば、その重みから始める（追加学習）。
+    LR_WARMUP（サイクル）が正なら、学習率を 0 から本来の値（1e-4）まで、そのサイクル数で直線に上げる。
+    11/16 の8分の試し（単独の重み 17,600 から・立ち上げなし）では、リプレイが30エピソード分のうちに学習を始めて
+    単独の42ケースが 失敗0・報酬7,196 → 50サイクルで失敗5・5,439 に崩れたため（単独版の再開は200エピソード集めてから始める）。"""
+    INIT_RUN = None
+    INIT_CYCLE = None
+    LR_WARMUP = 0
+    LR_BASE = 1e-4
+
+    def update_network(self, run_minibatchs, dwell_minibatchs):
+        if self.LR_WARMUP > 0:
+            lr = self.LR_BASE * min(1.0, (self.n_cycles + 1) / float(self.LR_WARMUP))
+            for opt in (self.opt_run, self.opt_dw):
+                try:
+                    opt.learning_rate.assign(lr)
+                except AttributeError:
+                    opt.learning_rate = lr
+        return super().update_network(run_minibatchs, dwell_minibatchs)
+
+    def define_network(self):
+        w = super().define_network()
+        if self.INIT_RUN:
+            c = self.INIT_CYCLE
+            return self.load_weight_files(os.path.join(self.INIT_RUN, f"{c}.weights.h5"),
+                                          os.path.join(self.INIT_RUN, f"{c}_dwell.weights.h5"))
+        return w
+
+
+def _write_ma_config(root, t0, cfg):
+    """主ループが出力先を作るのを待ち、ma_config.json を書く（主ループは単独版のまま動くため）。"""
+    for _ in range(600):
+        cands = [d for d in glob.glob(os.path.join(root, OUT_DIR_NAME, "*_split")) if os.path.getmtime(d) >= t0 - 1]
+        if cands:
+            d = max(cands, key=os.path.getmtime)
+            with open(os.path.join(d, "ma_config.json"), "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+            print(f"[apex_ma_ymulti] マルチの設定を書いた: {d}/ma_config.json")
+            return
+        time.sleep(1.0)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="複数列車の協調運転の学習（マルチエージェント化 M2）")
+    ap.add_argument("--route", default=None, choices=["base", "ext5"],
+                    help="路線（既定は環境変数 YMULTI_ROUTE、無ければ base＝羽前成田→白兎→蚕桑。ext5＝5駅・2026-11-25）")
+    ap.add_argument("--actors", type=int, default=6)
+    ap.add_argument("--ma-prob", type=float, default=0.7, help="マルチのエピソードの割合（残りは単独のエピソード）")
+    ap.add_argument("--ma-rule-prob", type=float, default=0.15, help="マルチのエピソードで列車の運転者をルール貪欲（お手本）にする確率")
+    ap.add_argument("--ma-ato-prob", type=float, default=0.15, help="同じく ATO にする確率（遷移は記録しない）")
+    ap.add_argument("--est", default="tstd", choices=["tstd", "speed", "plan"], help="先行が次駅に着く時刻の推定")
+    ap.add_argument("--init-run", default=None, help="単独の重みから続けるときの run（data_ymulti/<run>）")
+    ap.add_argument("--init-cycle", type=int, default=None, help="その run のサイクル（既定は失敗0で報酬の合計が最も高いもの）")
+    ap.add_argument("--lr-warmup-cycles", type=int, default=None,
+                    help="学習率を0から本来の値まで上げるサイクル数（既定: 単独の重みから続けるなら1000・最初からなら0）")
+    ap.add_argument("--test-interval", type=int, default=None, help="既定は base 100・ext5 200（5駅のテスト75ケースは約12分）")
+    ap.add_argument("--target-sync", type=int, default=S.TARGET_SYNC)
+    ap.add_argument("--demo-prob", type=float, default=S.DEMO_PROB, help="単独のエピソードで規則どおりの走りに切り替える確率（単独版と同じ）")
+    ap.add_argument("--run-nstep", type=int, default=S.RUN_NSTEP)
+    ap.add_argument("--hw-std", default=None, choices=["ma", "single"],
+                    help="マルチのエピソードの列車間隔の乖離の標準（2026-11-26）: ma＝マルチの間隔の標準表（全列車が標準運転・定時なら0）・"
+                         "single＝本体の表（11/26 までと同じ）。既定は 5駅 ma・今の2区間 single。単独のエピソードはいつも本体の表")
+    args = ap.parse_args()
+
+    root = os.path.abspath(os.path.dirname(__file__))
+    if args.route and args.route != CFG.ROUTE:
+        raise SystemExit(f"--route {args.route} と読み込んだ路線 {CFG.ROUTE} が違います")
+    if args.test_interval is None:
+        args.test_interval = 200 if CFG.ROUTE == "ext5" else 100
+    if args.init_run and args.init_cycle is None:
+        import eval_ma_ymulti as E          # 既定のサイクル（分析で選んだもの）か、失敗0で報酬の合計が最も高いサイクルを選ぶだけ
+        args.init_cycle = E.dqn_pick_cycle(args.init_run)
+    if args.init_run:
+        args.init_run = os.path.abspath(args.init_run)
+        for suf in ("", "_dwell"):
+            p = os.path.join(args.init_run, f"{args.init_cycle}{suf}.weights.h5")
+            if not os.path.exists(p):
+                raise FileNotFoundError(p)
+    ActorMA.MA_PROB, ActorMA.RULE_PROB, ActorMA.ATO_PROB, ActorMA.EST = (args.ma_prob, args.ma_rule_prob,
+                                                                         args.ma_ato_prob, args.est)
+    import ma_headway_table_ymulti as MHT
+    if args.hw_std is None:
+        args.hw_std = MHT.default_mode()
+    if args.hw_std == "ma":
+        MHT.MAHeadwayTable()            # 表が無ければここで止める（Actor が立ち上がってから止まらないように）
+    ActorMA.HW_STD = args.hw_std
+    if args.lr_warmup_cycles is None:
+        args.lr_warmup_cycles = 1000 if args.init_run else 0
+    LearnerMA.INIT_RUN, LearnerMA.INIT_CYCLE = args.init_run, args.init_cycle
+    LearnerMA.LR_WARMUP = int(args.lr_warmup_cycles)
+    S.ActorSplit = ray.remote(ActorMA)
+    S.LearnerSplit = ray.remote(num_gpus=1)(LearnerMA)
+    S.CFG.DATA_DIR = OUT_DIR_NAME                 # このプロセスの中だけ（出力先を data_ma_ymulti/ にする）
+    os.makedirs(os.path.join(root, OUT_DIR_NAME), exist_ok=True)
+    import eval_ma_ymulti as E
+    cfg = {"作成": datetime.datetime.now().isoformat(timespec="seconds"),
+           "ma_prob": args.ma_prob, "ma_rule_prob": args.ma_rule_prob, "ma_ato_prob": args.ma_ato_prob,
+           "est_method": args.est, "init_run": args.init_run, "init_cycle": args.init_cycle,
+           "lr_warmup_cycles": args.lr_warmup_cycles, "hw_std": args.hw_std,
+           # 【2026-11-19】説明の文字列だけ直した（11/18 から引き方は「間隔120秒か90〜119秒・羽前成田の発車で前の列車と90秒以上」。
+           #  11/19 01:38 の run の ma_config.json には古い「60〜150秒」が書かれているが、実際の引き方は 11/18 14:53 の新しいもの）
+           "route": CFG.ROUTE, "test_interval": args.test_interval,
+           "episode_sampler": ("ma_scenarios_ymulti.sample_train_episode_ext5（3〜5本〔5本が半分〕・間隔120秒か90〜119秒・羽前成田の発車で前の列車と"
+                               f"{MSC.MIN_HW:.0f}秒以上・初期の遅れ・白兎／蚕桑／鮎貝の延び・走行表の先行0.3〔無ければ標準運転の先行〕・"
+                               "後続モデル0.3・指令0.15〔4駅・最短＋指数分布〕・β）" if CFG.ROUTE == "ext5" else
+                               "ma_scenarios_ymulti.sample_train_episode（2〜4本・間隔120秒か90〜119秒・羽前成田の発車で前の列車と"
+                               f"{MSC.MIN_HW:.0f}秒以上・初期の遅れ・白兎の延び・"
+                               "走行表の先行0.3〔無ければダイヤどおりの先行〕・後続モデル0.3・指令0.15〔最短＋指数分布〕・β）"),
+           "drivers": "DQN（共有の Q網・ε探索）・ルール貪欲（お手本・遷移を記録）・ATO（遷移を記録しない）",
+           "versions": E.versions()}
+    threading.Thread(target=_write_ma_config, args=(root, time.time(), cfg), daemon=True).start()
+    print(f"[apex_ma_ymulti] 路線 {CFG.ROUTE}（{'→'.join(MS.ROUTE_NAMES[1:])}・テスト {args.test_interval} サイクルごと・"
+          f"報酬NN {CFG.REWARD_NN_DIR or '作業フォルダ直下'}・出力 {OUT_DIR_NAME}/）/ "
+          f"マルチのエピソード {args.ma_prob:.2f}（運転者: ルール貪欲 {args.ma_rule_prob:.2f}・ATO "
+          f"{args.ma_ato_prob:.2f}・残りは DQN）/ 先行の到着の推定 {args.est} / "
+          + (f"単独の重みから続ける: {args.init_run} サイクル {args.init_cycle}" if args.init_run else "最初から")
+          + f" / 学習率の立ち上げ {args.lr_warmup_cycles} サイクル / 乖離の標準 {args.hw_std}", flush=True)
+    S.main(num_actors=args.actors, stop_mode="rough", test_interval=args.test_interval, target_sync=args.target_sync,
+           demo_prob=args.demo_prob, run_nstep=args.run_nstep, long_dwell_obs=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,15 @@
+/home/haru1/apex-train/.venv/lib/python3.11/site-packages/google/api_core/_python_version_support.py:273: FutureWarning: You are using a Python version (3.11.15) which Google will stop supporting in new releases of google.api_core once it reaches its end of life (2027-10-24). Please upgrade to the latest Python version, or at least Python 3.12, to continue receiving updates for google.api_core past that date.
+  warnings.warn(message, FutureWarning)
+            到達     蚕桑遅れ   蚕桑遅れ実質  駅間停車s   抑えs  強制制動  力行kWh  上端超え     切替    短い相
+variant                                                                       
+M        0.952  134.800  132.875    0.0   0.0     0  3.316     0  7.524  1.452
+N        0.952  134.800  132.875    0.0   0.0     0  3.316     0  7.524  1.452
+Q        0.952  132.775  130.925    7.0  16.0    40  3.351     0  7.024  1.381
+QN       0.952  134.800  132.875    0.0   0.0     0  3.316     0  7.524  1.452
+R        0.952  133.375  131.500    7.0  16.0    40  3.378     0  7.190  1.333
+RL       0.952  144.900  142.400    0.0   0.0     0  3.630     0  9.857  1.214
+RN       0.952  136.750  134.100    0.0   0.0     0  3.349     0  7.952  1.357
+T        0.952  133.375  131.500    7.0  16.0    40  3.378     0  7.190  1.333
+TN       0.952  136.750  134.100    0.0   0.0     0  3.349     0  7.952  1.357
+v20      0.952  132.775  130.925    7.0  16.0    40  3.351     0  7.024  1.381
+所要 314秒

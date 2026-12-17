@@ -71,7 +71,11 @@ def setup_japanese_font():
 # =============================================================================
 class StandardCurveMulti:
     def __init__(self, line_name="tozai", section=0, target_time=None,
-                 hold_band=None, atc_mode=None, t_min=5.0):
+                 hold_band=None, atc_mode=None, t_min=5.0, notches=None, atc_margin=0.0):
+        # 【2026-10-24】notches: 使うノッチの組（既定は5ノッチ LC.NOTCH_ORDER。3ノッチなら ("P1", "C", "B1")）。
+        # atc_margin: ATC 現示から下げる余裕[km/h]（既定0＝今までどおり。現示に触れないように走る標準運転曲線で使う）
+        self.notches = tuple(notches) if notches else tuple(LC.NOTCH_ORDER)
+        self.atc_margin = float(atc_margin)
         self.track = get_track(line_name)
         self.vehicle = Vehicle(self.track.cfg["vehicle"])
         self.line_name = line_name
@@ -104,7 +108,7 @@ class StandardCurveMulti:
         x_end = self.x1 + 0.05
         n = int((x_end - self.x0) / dx) + 2
         xs = self.x0 + dx * np.arange(n)
-        c = np.array([self.track.atc_limit(x) for x in xs])
+        c = np.array([self.track.atc_limit(x) - self.atc_margin for x in xs])
         if self.atc_mode == "anticipatory":
             for i in range(n - 2, -1, -1):
                 v = c[i + 1]
@@ -162,10 +166,11 @@ class StandardCurveMulti:
         hold : 加速度の絶対値が最小のノッチ。|a_hold| がほぼ0なら**真の定速保持**ができる
                （−35‰でのB2、+35‰でのP2がこれに当たる。§4.7.1）
         """
-        acc = {c: self.vehicle.accel(FROM_CODE[c], v, g) for c in LC.NOTCH_ORDER}
-        hold = min(LC.NOTCH_ORDER, key=lambda c: abs(acc[c]))
-        pos = [c for c in LC.NOTCH_ORDER if acc[c] > 1e-6]
-        neg = [c for c in LC.NOTCH_ORDER if acc[c] < -1e-6]
+        order = [c for c in LC.NOTCH_ORDER if c in self.notches]     # 強い順（使うノッチだけ）
+        acc = {c: self.vehicle.accel(FROM_CODE[c], v, g) for c in order}
+        hold = min(order, key=lambda c: abs(acc[c]))
+        pos = [c for c in order if acc[c] > 1e-6]
+        neg = [c for c in order if acc[c] < -1e-6]
         up = pos[-1] if pos else "P1"     # NOTCH_ORDER は強い順なので末尾が最弱
         dn = neg[0] if neg else "B1"
         return up, dn, hold, acc[hold]

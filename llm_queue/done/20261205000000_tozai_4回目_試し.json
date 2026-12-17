@@ -1,0 +1,13 @@
+{
+  "name": "東西線 t29 試し評価（4回目・発車直後も標準運転曲線・v28/v29・駅で備えて待たない〔v31〕・マルチの状態 101行）",
+  "line": "tozai",
+  "route": "tozai",
+  "in_dir": "評価用csv_Tozai_ymulti_4回目_試し",
+  "out_dir": "評価済ログ_Tozai_ymulti_4回目_試し",
+  "workers": 3,
+  "expect_prompt": "t29",
+  "cwd": "/home/haru1/apex-train",
+  "env": {},
+  "args": [],
+  "結果": "完了 101/101"
+}

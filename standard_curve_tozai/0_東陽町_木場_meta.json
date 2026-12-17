@@ -1,0 +1,144 @@
+{
+  "section": 0,
+  "departure": "東陽町",
+  "arrival": "木場",
+  "departure_km": 16.0118,
+  "arrival_km": 15.0473,
+  "distance_m": 964.5,
+  "target_time": 80.0,
+  "min_time": 70.6,
+  "method": "dp",
+  "v_hold": null,
+  "coast_start_m": 96.4,
+  "arrival_time": 79.97,
+  "stop_error_m": -0.001,
+  "v_max": 61.96,
+  "max_over_atc_kmh": -13.04,
+  "energy_kJ_per_t": 87.53,
+  "brake_kJ_per_t": 129.25,
+  "notch_changes": 2,
+  "short_phases": 0,
+  "sawtooth": 0,
+  "notch_seconds": {
+    "力行": 14.2,
+    "惰行": 44.1,
+    "制動": 21.7
+  },
+  "phases": [
+    {
+      "notch": "力行",
+      "seconds": 14.2,
+      "from_m": 0.0,
+      "to_m": 96.3,
+      "v_from": 0.0,
+      "v_to": 48.3
+    },
+    {
+      "notch": "惰行",
+      "seconds": 44.1,
+      "from_m": 96.4,
+      "to_m": 778.5,
+      "v_from": 48.3,
+      "v_to": 60.6
+    },
+    {
+      "notch": "制動",
+      "seconds": 21.7,
+      "from_m": 778.7,
+      "to_m": 964.5,
+      "v_from": 60.6,
+      "v_to": 1.7
+    }
+  ],
+  "dwell_at_arrival_s": 25.0,
+  "candidates": {
+    "pattern": {
+      "arrival_time": 79.82,
+      "stop_error_m": -0.001,
+      "v_max": 62.36,
+      "max_over_atc_kmh": -12.64,
+      "energy_kJ_per_t": 89.82,
+      "brake_kJ_per_t": 131.25,
+      "notch_changes": 2,
+      "short_phases": 0,
+      "sawtooth": 0,
+      "notch_seconds": {
+        "力行": 14.4,
+        "惰行": 43.3,
+        "制動": 22.1
+      },
+      "phases": [
+        {
+          "notch": "力行",
+          "seconds": 14.4,
+          "from_m": 0.0,
+          "to_m": 99.3,
+          "v_from": 0.0,
+          "v_to": 49.0
+        },
+        {
+          "notch": "惰行",
+          "seconds": 43.3,
+          "from_m": 99.4,
+          "to_m": 775.6,
+          "v_from": 49.0,
+          "v_to": 61.1
+        },
+        {
+          "notch": "制動",
+          "seconds": 22.1,
+          "from_m": 775.8,
+          "to_m": 964.5,
+          "v_from": 61.1,
+          "v_to": 1.0
+        }
+      ],
+      "v_hold": 48.0
+    },
+    "dp": {
+      "arrival_time": 79.97,
+      "stop_error_m": -0.001,
+      "v_max": 61.96,
+      "max_over_atc_kmh": -13.04,
+      "energy_kJ_per_t": 87.53,
+      "brake_kJ_per_t": 129.25,
+      "notch_changes": 2,
+      "short_phases": 0,
+      "sawtooth": 0,
+      "notch_seconds": {
+        "力行": 14.2,
+        "惰行": 44.1,
+        "制動": 21.7
+      },
+      "phases": [
+        {
+          "notch": "力行",
+          "seconds": 14.2,
+          "from_m": 0.0,
+          "to_m": 96.3,
+          "v_from": 0.0,
+          "v_to": 48.3
+        },
+        {
+          "notch": "惰行",
+          "seconds": 44.1,
+          "from_m": 96.4,
+          "to_m": 778.5,
+          "v_from": 48.3,
+          "v_to": 60.6
+        },
+        {
+          "notch": "制動",
+          "seconds": 21.7,
+          "from_m": 778.7,
+          "to_m": 964.5,
+          "v_from": 60.6,
+          "v_to": 1.7
+        }
+      ],
+      "phi_s": 0.2,
+      "deadline_s": 80.952,
+      "policy_overrides": 0
+    }
+  }
+}

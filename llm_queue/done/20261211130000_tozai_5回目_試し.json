@@ -1,0 +1,13 @@
+{
+  "name": "東西線 t30 試し評価（5回目・P3: 後ろは遅れた先行を待たない・前の列車が駅で間隔をそろえる・90行）",
+  "line": "tozai",
+  "route": "tozai",
+  "in_dir": "評価用csv_Tozai_ymulti_5回目_試し",
+  "out_dir": "評価済ログ_Tozai_ymulti_5回目_試し",
+  "workers": 3,
+  "expect_prompt": "t30",
+  "cwd": "/home/haru1/apex-train",
+  "env": {},
+  "args": [],
+  "結果": "完了 90/90"
+}

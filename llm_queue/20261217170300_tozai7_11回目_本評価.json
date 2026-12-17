@@ -1,0 +1,12 @@
+{
+  "name": "東西線 7時台の評価用データ 11回目（t34）の本評価",
+  "line": "tozai",
+  "route": "tozai",
+  "in_dir": "評価用csv_Tozai7_ymulti_11回目",
+  "out_dir": "評価済ログ_Tozai7_ymulti_11回目",
+  "workers": 3,
+  "expect_prompt": "t34",
+  "cwd": "/home/haru1/apex-train",
+  "env": {"YMULTI_TOZAI_TT": "7"},
+  "args": []
+}

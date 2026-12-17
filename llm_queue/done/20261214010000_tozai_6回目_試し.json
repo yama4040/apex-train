@@ -1,0 +1,13 @@
+{
+  "name": "東西線 報酬NN の穴の試し評価（6回目・帯の再力行・v_std より遅い惰行・指令の停車ほか・57行）",
+  "line": "tozai",
+  "route": "tozai",
+  "in_dir": "評価用csv_Tozai_ymulti_6回目_試し",
+  "out_dir": "評価済ログ_Tozai_ymulti_6回目_試し",
+  "workers": 3,
+  "expect_prompt": "t30",
+  "cwd": "/home/haru1/apex-train",
+  "env": {},
+  "args": [],
+  "結果": "完了 57/57"
+}

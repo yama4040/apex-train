@@ -1,0 +1,15 @@
+{
+  "ato": {
+    "sig_brake": 1.0,
+    "sig_release": 5.0,
+    "reaccel": 10.0,
+    "rise": 3.0,
+    "sig_margin": 3.0,
+    "repower": 2.0,
+    "min_power_s": 3.0
+  },
+  "stop_mode": "rough",
+  "reward": "rule",
+  "source": "今のテストケース（apex_ymulti.TEST_CASES）",
+  "説明": "既存の ATO を模倣した運転（ato_curve_ymulti.py の説明の①〜⑤）"
+}

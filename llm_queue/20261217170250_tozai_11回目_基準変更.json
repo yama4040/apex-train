@@ -1,0 +1,11 @@
+{
+  "name": "東西線の評価用データ 11回目（t34）の基準変更（元の鍵のまま評価し直す）",
+  "line": "tozai",
+  "route": "tozai",
+  "in_dir": "評価用csv_Tozai_ymulti_11回目_基準変更",
+  "out_dir": "評価済ログ_Tozai_ymulti_11回目_基準変更",
+  "workers": 3,
+  "expect_prompt": "t34",
+  "cwd": "/home/haru1/apex-train",
+  "args": []
+}

@@ -73,7 +73,7 @@ VEHICLES = {
 # =============================================================================
 LINES = {
     "tozai": {
-        "name": "東京メトロ東西線(下り)",
+        "name": "東京メトロ東西線(B線・中野方面)",
         "dir": "input/Tozai_line",
         "station_csv": "Tozai_line_Station.csv",
         "grade_csv": "Tozai_line_grade.csv",
@@ -87,6 +87,10 @@ LINES = {
         "atc_mode": "anticipatory",      # (a)予見型（既定）／"pattern" で(b)追従型（§7.4.1）
         # 3駅スコープ（東陽町・木場・門前仲町）。茅場町まで含めたい場合は3→4に伸ばす
         "default_stations": [0, 1, 2],
+        # 【2026-10-24】利用者が東陽町→九段下（8駅）のデータに更新した。駅のCSVの停車時間の列は stay_a_time
+        # （各駅の標準的な停車時間。時間帯によってはこれより長い）。九段下のキロ程は利用者が 9.8656 → 8.9146 に直した
+        # （それまで station_fix で 8.8656 と仮に読み替えていた。読み替えの仕組み〔track_multi〕は残してある）
+        "station_fix": {},
     },
     "yamagata": {
         "name": "山形鉄道フラワー長井線",

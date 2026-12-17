@@ -1,0 +1,473 @@
+# -*- coding: utf-8 -*-
+"""
+駅間停車の見込み（先行列車の動きを見積もり、自列車を先に走らせる）。設計メモ §10.68・§10.69・§10.72。
+【2026-10-30 試作】→【v16（利用者の判断・10/30）】環境・プロンプト・ルール報酬・特徴量が共有する。
+生の状態の1行（環境の last_raw_state・評価用CSV・学習データの行）からも同じ計算ができる（fields_from_raw・ensure_fc）。
+環境もこの関数で生の状態に fc_* の列を書くので、過去の学習データの行と新しい行で値の出し方が同じになる。
+
+先行の今の位置・速度・次駅に止まっているか（止まってからの秒）・先行の遅れ・指令だけから先行の動きを見積もり、
+自列車を標準運転（v_std に沿う。上限 cap があれば min(v_std, cap)）で1秒刻みに走らせて、
+停止限界（先行の先頭から70m手前）で止められる秒・CBTC で制動させられる秒・次駅に着く秒を数える。
+止まらない最大の速度は二分探索で求める。既存のモジュール（環境・目標速度・設定）は読むだけで、変えない。
+
+先行の停車の見込み方（how）:
+  "所定"     先行が次駅に着く前は30秒（先行が30秒以上遅れていれば45秒・指令の当該駅ならその時間）。
+             止まっていれば環境の先行クリア残時間（A案込み: 見込みを超えた分は、超えた時間と同じくらい・最低15秒）
+  "最大"     突発的な遅延の上限（30秒）まで延びる＝60秒（指令があればその時間との大きい方）
+  "追加20秒" 利用者の目安（2026-10-30）: 標準停車（30秒）を5秒超えたら、ドアの再開閉で追加20秒かかる＝55秒で発車。
+             それを超えて止まっていれば、A案と同じく超えた時間と同じくらい（最低15秒）まだ止まると見込む
+
+使い方:
+    import stop_forecast_ymulti as SF
+    SF.forecast(env, "最大")                 # {"停車秒", "抑え秒", "着", "発車まで"}
+    SF.stop_free_cap(env, "最大")            # 止まらない最大の速度[km/h]（標準運転でも止まらなければ None）
+
+単体実行で、先行の団子のテストケースを標準運転で走らせながら見込みを表示する:
+    uv run python stop_forecast_ymulti.py
+"""
+import os
+import codecs
+import types
+
+import config_ymulti as CFG
+import required_speed_ymulti as rsm
+
+DT = 1.0                     # 見積もりの刻み[s]
+FWD_TOP_KMH = 55.0           # 発車した先行が加速する上限の目安[km/h]
+FWD_CRAWL_KMH = 15.0         # 走っている先行の速度がこれより遅いときも、この速度で駅へ向かうとみる
+GUARD_M = 5.0                # 停止限界の手前の余裕[m]（環境の CBTC の先読みと同じ程度）
+STD_DWELL = CFG.STD_DWELL    # 標準停車 30秒
+WORST_DWELL = CFG.STD_DWELL + 30.0          # 突発的な遅延の上限（30秒）まで止まる＝60秒
+USER_OVER_TRIGGER_S = 5.0    # 利用者の目安: 標準停車をこの秒数超えたら
+USER_EXTRA_S = 20.0          # 追加でこの秒数（ドアの再開閉）かかる
+HOWS = ("所定", "最大", "追加20秒")
+# 環境（environment_ymulti）の定数と同じ値（環境を読み込むと循環するので手元に持つ。environment_ymulti の起動時に一致を確かめる）
+DELAY_DWELL_THRESHOLD_S = 30.0     # 先行の前駅出発遅延[秒]がこれ以上なら
+ASSUMED_DELAYED_DWELL_S = 45.0     # 次駅での停車を45秒とみる
+UNAVOIDABLE_CAP = 5.5              # 止まらない最大の速度がこれ以下＝どの速度でも止められる（避けられない）
+
+
+def _planned_dwell(env, how):
+    """先行が次駅に着く前の、次駅での停車の見込み[s]。"""
+    delayed = getattr(env, "forward_train_delay", 0.0) >= DELAY_DWELL_THRESHOLD_S
+    dwell = ASSUMED_DELAYED_DWELL_S if delayed else STD_DWELL
+    if how == "追加20秒":
+        dwell = STD_DWELL                     # 利用者の目安は「標準停車」から数える
+    if env.dispatch_active and env.dispatch_station_index == env.section + 1:
+        dwell = max(dwell, env.dispatch_expected_dwell)
+    if how == "最大":
+        dwell = max(dwell, WORST_DWELL)
+    return dwell
+
+
+def _remaining_dwell(env, how):
+    """先行が次駅に止まっているときの、発車までの残り秒の見込み。"""
+    if how == "所定":
+        return env.forward_clear_remaining_time
+    el = env.forward_dwell_elapsed
+    if how == "最大":
+        return max(env.forward_clear_remaining_time, WORST_DWELL - el)
+    # 追加20秒
+    planned = STD_DWELL
+    if env.dispatch_active and env.dispatch_station_index == env.section + 1:
+        planned = max(planned, env.dispatch_expected_dwell)
+    if el < planned + USER_OVER_TRIGGER_S:
+        return max(planned - el, 0.0)                         # まもなく発車（5秒超えるまでは延びるとみない）
+    if el < planned + USER_OVER_TRIGGER_S + USER_EXTRA_S:
+        return planned + USER_OVER_TRIGGER_S + USER_EXTRA_S - el
+    return CFG.expected_remaining_overstay(el - (planned + USER_OVER_TRIGGER_S + USER_EXTRA_S))
+
+
+_AFTER_CACHE = {}
+
+
+def _after_departure(d, x0, v0):
+    """発車（または今）から d 秒後の先行の位置[km]。力行で FWD_TOP_KMH まで加速し、その後はその速度で走る。"""
+    key = (round(x0, 3), round(v0))
+    path = _AFTER_CACHE.get(key)
+    if path is None:
+        x, v, path = x0, v0, [x0]
+        for _ in range(600):
+            a = rsm.power_accel(x, v) if v < FWD_TOP_KMH else 0.0
+            v2 = v + a * DT
+            x += (v + v2) / 2.0 / 3600.0 * DT
+            v = v2
+            path.append(x)
+        if len(_AFTER_CACHE) > 5000:
+            _AFTER_CACHE.clear()
+        _AFTER_CACHE[key] = path
+    i = int(d / DT)
+    return path[min(i, len(path) - 1)]
+
+
+def forward_plan(env, how="所定"):
+    """(今からの秒 t → 先行の先頭の位置[km] の関数, 先行が自列車の次駅を発車するまでの秒の見込み)。先行がいなければ (None, 0)。"""
+    f = env.fowerd_train
+    if f is None:
+        return None, 0.0
+    P = env.arrival_station["position"]
+    xf, vf = f.position, f.speed
+    # 次駅を発車済み。【2026-10-30 v16】駅を出た直後（駅から2m 以内で動き出している）も発車済み（環境の forward_departed_next を見る。
+    # 以前は位置だけで見ており、この数歩は「これから駅に着いて止まる」とみなして、もう一度停車の見込みを足していた）
+    if xf >= P + 0.002 or (getattr(env, "forward_departed_next", "") == "発車済み" and xf >= P - 0.0005):
+        return (lambda t, x0=xf, v0=vf: _after_departure(t, x0, v0)), 0.0
+    if abs(xf - P) < 0.01 and vf < 0.5:                  # 次駅に止まっている
+        t_dep = _remaining_dwell(env, how)
+        return (lambda t, td=t_dep: P if t < td else _after_departure(t - td, P, 0.0)), t_dep
+    # 次駅へ走っている: 今の速度（遅すぎれば FWD_CRAWL_KMH）を保って駅に止まるとみる
+    bc = rsm.get_brake_curve(P)
+    vc = max(vf, FWD_CRAWL_KMH)
+    x, v, t, path = xf, vf, 0.0, [xf]
+    while x < P - 0.0005 and t < 600.0:
+        if v >= bc.speed_at(x) - 0.3:
+            a = rsm.brake_accel(x, v)
+        elif v < vc - 1.0:
+            a = rsm.power_accel(x, v)
+        else:
+            a = rsm.coast_accel(x, v)
+        v2 = max(0.0, v + a * DT)
+        x = min(P, x + (v + v2) / 2.0 / 3600.0 * DT)
+        v = v2 if v2 > 0.05 or x >= P - 0.0005 else 3.0   # 止まりかけたら這って駅へ（見積もりなので粗くてよい）
+        t += DT
+        path.append(x)
+    t_arr = t
+    t_dep = t_arr + _planned_dwell(env, how)
+
+    def pos(tt, path=path, t_arr=t_arr, t_dep=t_dep):
+        if tt < t_arr:
+            return path[min(int(tt / DT), len(path) - 1)]
+        if tt < t_dep:
+            return P
+        return _after_departure(tt - t_dep, P, 0.0)
+    return pos, t_dep
+
+
+def forecast(env, how="所定", cap=None, horizon=480.0, brake_above_cap=True):
+    """自列車を今の状態から標準運転（cap があれば min(v_std, cap)。cap+3km/h を超えたら制動で落とす。brake_above_cap=False なら惰行だけで落とす）で
+    走らせた見積もり。
+
+    戻り値 {"停車秒": 駅間で止められる秒, "抑え秒": CBTC で制動させられる秒, "着": 次駅に着くまでの秒, "発車まで": 先行の発車の見込み}
+    """
+    fpos, t_dep = forward_plan(env, how)
+    P = env.arrival_station["position"]
+    bc = rsm.get_brake_curve(P)
+    x, v, t = env.position, env.speed, 0.0
+    held = stopped = 0.0
+    sec = env.section
+    braking = False
+    while t < horizon:
+        if x >= P - 0.0005 and v <= 0.5:
+            break
+        tgt = max(env.v_std_table.v_std(sec, x), 8.0)
+        if cap is not None:
+            tgt = min(tgt, cap)
+        cb = False
+        if fpos is not None:
+            lim = fpos(t) - CFG.CBTC_HEAD_MARGIN_KM          # 停止限界
+            if lim < P + 0.001:
+                need = rsm.moving_stop_distance_m(v, x)
+                cb = (lim - x) * 1000.0 - need <= GUARD_M + v / 3.6 * DT
+        if braking or v >= bc.speed_at(x) - 0.2:
+            braking = True
+            a = rsm.brake_accel(x, v)
+        elif cb:
+            a = rsm.brake_accel(x, v)
+            held += DT
+        elif v < tgt - 0.5:
+            a = rsm.power_accel(x, v)
+        elif cap is not None and v > cap + 3.0 and brake_above_cap:
+            a = rsm.brake_accel(x, v)
+        else:
+            a = rsm.coast_accel(x, v)
+        v2 = max(0.0, v + a * DT)
+        x += (v + v2) / 2.0 / 3600.0 * DT
+        v = v2
+        t += DT
+        if v <= 0.5 and x < P - 0.02:
+            stopped += DT
+            if not cb:
+                v = max(v, 1.0)                 # 先行が動いたのに止まっている（見積もりの粗さ）→ 動かす
+    return {"停車秒": stopped, "抑え秒": held, "着": t, "発車まで": t_dep}
+
+
+def stop_free_cap(env, how="最大", lo=5.0, hi=70.0, iters=8):
+    """駅間で止められない（停車秒0）最大の速度[km/h]。標準運転で止まらなければ None。止まらない速度が無ければ lo。"""
+    if forecast(env, how)["停車秒"] <= 0.0:
+        return None
+    best = lo
+    for _ in range(iters):
+        mid = (lo + hi) / 2.0
+        if forecast(env, how, cap=mid)["停車秒"] <= 0.0:
+            best, lo = mid, mid
+        else:
+            hi = mid
+    return best
+
+
+def coast_enough(env, how, cap):
+    """今が上限より速いとき、制動を使わず惰行だけで上限まで落としても（そのあとは上限で走る）駅間で止められないか。"""
+    if cap is None or env.speed <= cap:
+        return True
+    return forecast(env, how, cap=cap, brake_above_cap=False)["停車秒"] <= 0.0
+
+
+def coast_reaches_limit(env):
+    """惰行のまま止まるべき位置（先行が次駅にいればその停止限界〔先頭から70m手前〕・いなければ駅）まで届くか。"""
+    arr = env.arrival_station["position"]
+    tgt = arr
+    f = env.fowerd_train
+    if f is not None and f.position < arr + 0.002:
+        tgt = min(arr, f.position - CFG.CBTC_HEAD_MARGIN_KM)
+    x, v = env.position, env.speed
+    for _ in range(900):
+        if x >= tgt - 0.005:
+            return True
+        v2 = v + rsm.coast_accel(x, v) * DT
+        if v2 <= 0.5:
+            return False
+        x += (v + v2) / 2.0 / 3600.0 * DT
+        v = v2
+    return True
+
+
+# =============================================================================
+# 【v16】生の状態の1行から見込みを計算する（環境・評価用CSV・学習データの行で同じ計算にする）
+# =============================================================================
+FC_KEYS = ("fc_dep_nom", "fc_dep_max", "fc_stop_nom", "fc_stop_max", "fc_held_nom", "fc_cap_max",
+           "fc_arr_std", "fc_arr_cap_max", "fc_coast_ok_max", "fc_coast_reach_limit")
+_STATIONS = None
+_VSTD = None
+
+
+def _stations():
+    """区間の駅の位置[km]（環境の _read_stations と同じ。input/Station.csv の CFG.STATION_INDICES の行）。"""
+    global _STATIONS
+    if _STATIONS is None:
+        import pandas as pd
+        base = os.path.dirname(os.path.abspath(__file__))
+        with codecs.open(os.path.join(base, "input/Station.csv"), "r", "utf-8", "ignore") as fh:
+            st = pd.read_csv(fh)
+        _STATIONS = [float(st["position"][i]) for i in CFG.STATION_INDICES]
+    return _STATIONS
+
+
+def _vstd_table():
+    global _VSTD
+    if _VSTD is None:
+        from standard_curve_ymulti import VStdTable
+        _VSTD = VStdTable()
+    return _VSTD
+
+
+def _num(raw, key, default=0.0):
+    v = raw.get(key, default) if hasattr(raw, "get") else default
+    if v is None or v == "":
+        return default
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return default
+    return default if v != v else v
+
+
+def _forward_from_info(info):
+    """forward_info の文字列 → (先行がいるか, 先頭どうしの距離[m], 速度[km/h])（reward_features_ymulti と同じ読み方）。"""
+    import reward_features_ymulti as rf
+    ex, d, v = rf.extract_forward_info(str(info or ""))
+    return ex >= 0.5, float(d), float(v)
+
+
+def raw_view(raw):
+    """forecast()・stop_free_cap()・coast_enough() が使う env の属性を、生の状態の値で用意したもの。走行中で先行がいなければ None。"""
+    if _num(raw, "is_dwelling") >= 0.5:
+        return None
+    exist, fdist, fv = _forward_from_info(raw.get("forward_info", ""))
+    if not exist:
+        return None
+    sec = int(_num(raw, "section", 0.0))
+    st = _stations()
+    if sec + 1 >= len(st):
+        return None
+    P = st[sec + 1]
+    x = _num(raw, "position", float("nan"))
+    if x != x:                                    # 位置の列が無い旧い行は、次駅までの距離から戻す
+        x = P - _num(raw, "dist_to_next_station") / 1000.0
+    ahead = _num(raw, "dispatch_station_ahead", -1.0)
+    dtype = str(raw.get("dispatch_type", "none") or "none")
+    return types.SimpleNamespace(
+        section=sec, position=x, speed=_num(raw, "current_speed"),
+        arrival_station={"position": P},
+        fowerd_train=types.SimpleNamespace(position=x + fdist / 1000.0, speed=fv),
+        forward_train_delay=_num(raw, "forward_train_delay"),
+        forward_clear_remaining_time=_num(raw, "forward_clear_remaining_time"),
+        forward_dwell_elapsed=_num(raw, "forward_dwell_elapsed"),
+        dispatch_active=(dtype not in ("none", "nan", "") and ahead >= 1.0),
+        dispatch_station_index=(sec + int(ahead)) if ahead >= 1.0 else -1,
+        dispatch_expected_dwell=_num(raw, "dispatch_expected_dwell"),
+        forward_departed_next=str(raw.get("forward_departed_next", "") or ""),
+        v_std_table=_vstd_table())
+
+
+def fields_from_raw(raw):
+    """生の状態の1行 → fc_* の列（走行中で先行がいなければすべて None）。
+
+    fc_dep_nom / fc_dep_max  先行が自列車の次駅を発車するまでの見込み[s]（所定／最大＝停車が60秒まで延びる。発車済みなら0）
+    fc_stop_nom / fc_stop_max 標準運転（v_std に沿う）で走ったとき、駅間で止められる秒（所定／最大）
+    fc_held_nom              所定の見込みで CBTC に制動させられる秒
+    fc_cap_max               最大の見込みで止められない最大の速度[km/h]（標準運転で止められなければ None・UNAVOIDABLE_CAP 以下＝避けられない）
+    fc_arr_std / fc_arr_cap_max  次駅に着くまでの秒（標準運転／上限で走る）
+    fc_coast_ok_max          上限を超えているとき、惰行だけで上限まで落としても止められないか（1/0）
+    fc_coast_reach_limit     惰行のまま止まるべき位置（先行が次駅にいればその停止限界）まで届くか（1/0）
+    """
+    out = {k: None for k in FC_KEYS}
+    view = raw_view(raw)
+    if view is None:
+        return out
+    nom = forecast(view, "所定")
+    mx = forecast(view, "最大")
+    out.update({"fc_dep_nom": nom["発車まで"], "fc_dep_max": mx["発車まで"], "fc_stop_nom": nom["停車秒"],
+                "fc_stop_max": mx["停車秒"], "fc_held_nom": nom["抑え秒"], "fc_arr_std": nom["着"]})
+    cap = stop_free_cap(view, "最大") if mx["停車秒"] > 0.0 else None
+    out["fc_cap_max"] = cap
+    if cap is not None:
+        out["fc_arr_cap_max"] = forecast(view, "最大", cap=cap)["着"]
+    out["fc_coast_ok_max"] = 1.0 if coast_enough(view, "最大", cap) else 0.0
+    out["fc_coast_reach_limit"] = 1.0 if coast_reaches_limit(view) else 0.0
+    return out
+
+
+def has_fc(raw):
+    """行に fc_* の列が入っているか（走行中で先行がいるのに fc_dep_nom が空なら、まだ計算していない）。"""
+    if not hasattr(raw, "get"):
+        return False
+    v = raw.get("fc_dep_nom", None)
+    if v is None or v == "":
+        return False
+    try:
+        return float(v) == float(v)
+    except (TypeError, ValueError):
+        return False
+
+
+def ensure_fc(raw):
+    """fc_* の列が無い行（v15 までの学習データ・評価用CSV）なら計算して書き込む。書き込めない行なら値の辞書を返す。
+
+    走行中で先行がいない行は計算しない（すべて None のまま。「見込みは無い」）。"""
+    if has_fc(raw) or raw_view(raw) is None:
+        return {k: raw.get(k) if hasattr(raw, "get") else None for k in FC_KEYS}
+    fc = fields_from_raw(raw)
+    try:
+        for k, v in fc.items():
+            raw[k] = v
+    except TypeError:
+        pass
+    return fc
+
+
+FC_VER = 16          # 生の状態を v16 の形に直したしるし（fc_ver 列）
+
+
+def fc_state(raw):
+    """(先行が自列車の次駅を塞いでいるか, 延びたら標準運転で駅間に止められるか, 止められない速度の上限)。見込みが無い行（停車中・先行なし）は None。"""
+    if _num(raw, "is_dwelling") >= 0.5:
+        return None
+    dep = raw.get("fc_dep_nom") if hasattr(raw, "get") else None
+    if dep is None or dep == "":
+        return None
+    try:
+        dep = float(dep)
+    except (TypeError, ValueError):
+        return None
+    if dep != dep:
+        return None
+    cap = raw.get("fc_cap_max")
+    try:
+        cap = None if cap is None or cap == "" else float(cap)
+        cap = None if cap is not None and cap != cap else cap
+    except (TypeError, ValueError):
+        cap = None
+    return dep > 0.0, _num(raw, "fc_stop_max") > 0.0, cap
+
+
+def v16_signal_free_speed(raw, old):
+    """v16 の「止められない速度の上限」（signal_free_speed の列に入れる値。プロンプトでは「止められない速度の上限」と呼ぶ）。
+
+    先行が次駅を塞いでいて延びたら止められる → 上限（どの速度でも止められるなら None＝「なし」）、それ以外 → 線路条件の制限速度（上限なし）。
+    見込みが無い行（停車中・先行なし）は v15 までの値（old）のまま。v15 までの現示回避速度は、先行の発車後の加速を遅く見積もり、
+    まだ走っている先行も駅に止まっているとみなすので、止められない場面でも低く出ていた（「標準運転で止まる」の適合率0.28。§10.68）。
+    """
+    st = fc_state(raw)
+    if st is None:
+        return old
+    blocking, stop, cap = st
+    if not blocking or not stop:
+        return _num(raw, "speed_limit", 70.0) or 70.0
+    if cap is None or cap <= CFG.FC_UNAVOIDABLE_CAP_KMH:
+        return None
+    return cap
+
+
+def is_v16(raw):
+    return _num(raw, "fc_ver", 0.0) >= FC_VER
+
+
+def upgrade_row_v16(raw):
+    """生の状態を v16 の形に直す（fc_* の列を計算して書き、signal_free_speed を見込みの上限に置き換え、v15 までの値を
+    signal_free_speed_v15 に残す）。環境は毎歩これを呼ぶ。v15 までの学習データ・評価用CSVの行もこれで直す（直し済みなら何もしない）。
+    書き込めない行（読み取り専用）なら何もしない。"""
+    if is_v16(raw):
+        return raw
+    try:
+        old = raw.get("signal_free_speed")
+        if old is not None and old != "":
+            try:
+                old = float(old)
+                old = None if old != old else old
+            except (TypeError, ValueError):
+                old = None
+        else:
+            old = None
+        fc = fields_from_raw(raw)
+        for k, v in fc.items():
+            raw[k] = v
+        raw["signal_free_speed_v15"] = old
+        raw["signal_free_speed"] = v16_signal_free_speed(raw, old)
+        raw["fc_ver"] = float(FC_VER)
+    except TypeError:
+        pass
+    return raw
+
+
+def summary(env):
+    """プロンプトの欄やログに使う見込みの一式（所定・最大・追加20秒）。"""
+    out = {}
+    for how in HOWS:
+        f = forecast(env, how)
+        out[how] = {**f, "上限": stop_free_cap(env, how) if f["停車秒"] > 0.0 else None}
+        if out[how]["上限"] is not None:
+            out[how]["上限で着"] = forecast(env, how, cap=out[how]["上限"])["着"]
+    return out
+
+
+if __name__ == "__main__":
+    import io
+    import contextlib
+    import check_reward_sanity_ymulti as S
+    import environment_ymulti as E
+    with contextlib.redirect_stdout(io.StringIO()):
+        env = E.EnvironmentYMulti(load_reward_predictor=False, reward_mode="rule", stop_mode="rough")
+    for sname, kw in S.SLOWFWD_SCENARIOS:
+        env.reset(**kw)
+        st, pol = {"braking": False}, S.follow()
+        print(sname)
+        for i in range(600):
+            a = S.apply_forbid(env, st, pol(env, st))
+            _, _, done = env.step(a)
+            if done:
+                break
+            if env.is_dwelling or env.fowerd_train is None or env.forward_clear_remaining_time <= 0 or int(env.t) % 25:
+                continue
+            sm = summary(env)
+            print(f"  t={env.t:.0f} 区間{env.section} {env.speed:.0f}km/h | "
+                  + " | ".join(f"{h}: 停車{sm[h]['停車秒']:.0f}秒・上限{'—' if sm[h]['上限'] is None else round(sm[h]['上限'])}"
+                               for h in HOWS))

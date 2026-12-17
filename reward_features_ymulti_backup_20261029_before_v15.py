@@ -1,0 +1,802 @@
+# -*- coding: utf-8 -*-
+"""
+複数駅間版（羽前成田→白兎→蚕桑）の状態スキーマと特徴量エンジニアリング。
+
+既存 `reward_features.py` は**一切変更しない**（apex2.py 系がそのまま使い続ける）。
+本モジュールは以下の4者が共有する**唯一の正準スキーマ**である。
+
+    environment_ymulti.py      … RL実行時に生の状態辞書を作る
+    generate_eval_csv_ymulti.py… LLM評価用の走行ログCSVを作る（列名＝RAW_COLS）
+    prompt_ymulti.py           … 生の状態辞書からLLMプロンプト本文を組み立てる
+    train_reward_network_ymulti.py / direct_reward_predictor_ymulti.py … NNの入出力
+
+既存版との主な違い
+  * **駅停車中の状態量**（is_dwelling / dwell_elapsed / dwell_over_std / 発車可否）を持つ
+  * **複数駅間の通算ダイヤ**（total_remaining_time / total_delay / stations_remaining）を持つ
+  * **標準運転曲線 v_std との速度差**を持つ（区間ごとの基準運転からの逸脱量）
+  * **惰行到達可能性**を持つ（白兎→蚕桑の +11.4‰ が 1km 続くため、惰行の可否が本質的）
+  * 運転モードに **hold_at_station**（駅停車中の発車判断）を追加
+  * 後続列車の列（b_*）は**枠だけ確保**して既定値（後続なし）で埋める。
+    後続列車を導入するときに列を足さずに済ませ、モデル世代の断絶を避けるため。
+
+【重要】既存の `評価用csv/` `train_reward_csv_direct/` とは**絶対に混ぜない**。
+3ノッチである点は同じだが、列構成・モード定義・プロンプト世代が異なる。
+"""
+import re
+
+import numpy as np
+
+import config_ymulti as CFG
+
+MODE_CLASSES = CFG.MODE_CLASSES
+MODE_CLASSES_ACTIVE = CFG.MODE_CLASSES_ACTIVE
+MODE_DIM = CFG.MODE_DIM
+
+
+def onehot_index(mode_str):
+    m = (mode_str or "normal").strip()
+    return MODE_CLASSES.index(m) if m in MODE_CLASSES else 0
+
+
+def mode_vector(raw, encoding="onehot"):
+    """報酬NNへ渡すモードのベクトル（MODE_DIM 次元）。
+
+    onehot   … `decide_mode()` の最優先モード1つだけに1を立てる（従来）。
+    multihot … `active_modes()` で**成立している全モード**に1を立てる（2026-10-05追加）。
+               one-hot は重複を最優先1つに潰すため、LLMが重複を見て優先を覆した行
+               （例: anti_mid_stop と spacing が重複し LLM が spacing を選んだ行）で
+               NNの入力が「anti_mid_stop だけ」と誤った情報になる。
+    学習側と推論側の両方がこの関数を使うので、方式が食い違うことはない。
+    """
+    if encoding == "multihot":
+        v = np.zeros(MODE_DIM, dtype=np.float32)
+        for m in active_modes(raw):
+            v[onehot_index(m[0])] = 1.0
+        return v
+    if encoding != "onehot":
+        raise ValueError(f"未知のモード符号化: {encoding!r}")
+    m = raw.get("mode") if hasattr(raw, "get") else None
+    if not isinstance(m, str) or m not in MODE_CLASSES:
+        m = decide_mode(raw)
+    return mode_to_onehot(m)
+
+
+def mode_to_onehot(mode_str):
+    v = np.zeros(MODE_DIM, dtype=np.float32)
+    v[onehot_index(mode_str)] = 1.0
+    return v
+
+
+# =============================================================================
+# 生の状態辞書の正準スキーマ（＝LLM評価用CSVの列）
+# =============================================================================
+RAW_COLS = [
+    # --- 識別・時刻 ---
+    "run_id", "time", "section", "position",
+    # --- フェーズ・ノッチ ---
+    "phase", "current_notch", "holding_time", "prev_notch", "prev_notch_duration",
+    # --- 速度 ---
+    "current_speed", "speed_limit", "signal_speed",
+    "required_speed", "target_speed_no_stop", "v_std", "v_std_deviation",
+    # 現示回避速度（先行が発車することを前提に、信号現示に当たらない最大の巡航速度）
+    "signal_free_speed",
+    # --- 次駅まで ---
+    "dist_to_next_station", "time_to_next_station", "req_stop_dist", "delta_stop",
+    # 実効停止点（駅とCBTC停止限界の手前側）に対する停止余裕
+    "delta_stop_eff", "dist_to_stop_limit",
+    # --- 勾配 ---
+    "current_gradient", "coast_accel", "power_accel",
+    "next_limit_info", "next_gradient_info",
+    # --- 惰行到達可能性（上り勾配での失速判定） ---
+    "coast_reachable", "coast_arrival_speed",
+    # --- 遅延・通算ダイヤ ---
+    "delay", "total_delay", "stations_remaining",
+    "total_remaining_distance", "total_remaining_time",
+    # --- 駅停車（発車判断） ---
+    "is_dwelling", "dwell_elapsed", "dwell_min", "dwell_max", "dwell_over_std",
+    "time_to_stop_limit",
+    # ダイヤの発車時刻までの残り[秒]（停車中だけ。正なら発車時刻より前＝今発車すると早発。2026-10-20 v8）
+    "sched_dep_remaining",
+    # --- 先行列車 ---
+    "forward_info", "forward_train_delay", "standard_headway",
+    "forward_clear_remaining_time", "forward_observed_delay",
+    "forward_dwell_elapsed", "forward_departed_next",
+    # --- 後続列車 ---
+    "backward_info", "backward_train_delay", "backward_dwell_elapsed",
+    "backward_departed", "backward_time_to_ego",
+    # --- 列車間隔（時間で測る。距離÷区間の換算速度） ---
+    "headway_forward", "headway_backward", "headway_std_imbalance", "headway_deviation",
+    # --- 指令交信（運転指令からの情報。先行の長時間停車を事前に知る唯一の因果的経路） ---
+    "dispatch_info", "dispatch_type", "dispatch_station_ahead",
+    "dispatch_elapsed", "dispatch_expected_dwell",
+    # --- エピソードの終わり（2026-10-23 v12）。失敗した歩だけ "失敗: <理由>"。fail_avoidable は評価用CSVだけ
+    #     （ほかのノッチなら失敗を避けられたか: 避けられた／避けられなかった）---
+    "episode_result", "fail_avoidable",
+    # --- LLMの出力 ---
+    "mode", "reward", "reason",
+]
+
+# LLMが埋める列（生成側は空にしておく）
+LLM_OUTPUT_COLS = ["mode", "reward", "reason"]
+
+
+# =============================================================================
+# テキスト情報のパース
+# =============================================================================
+def extract_limit_info(text):
+    text = str(text)
+    if "この先制限速度なし" in text:
+        return 0.0, 0.0, 0.0
+    m = re.search(r"(\d+)m先に制限速度(\d+)km/h", text)
+    if m:
+        return 1.0, float(m.group(1)), float(m.group(2))
+    return 0.0, 0.0, 0.0
+
+
+def extract_gradient_info(text):
+    text = str(text)
+    if "この先目立った勾配なし" in text:
+        return 0.0, 0.0, 0.0
+    m = re.search(r"(\d+)m先に(上り|下り)勾配(\d+\.?\d*)‰あり", text)
+    if m:
+        val = float(m.group(3))
+        if m.group(2) == "下り":
+            val = -val
+        return 1.0, float(m.group(1)), val
+    m2 = re.search(r"(\d+)m先で(?:上り|下り)勾配\d+\.?\d*‰が終わり平坦になる", text)
+    if m2:
+        return 1.0, float(m2.group(1)), 0.0
+    return 0.0, 0.0, 0.0
+
+
+def extract_forward_info(text):
+    text = str(text)
+    if "先行列車なし" in text or text == "nan":
+        return 0.0, 5000.0, 0.0
+    m = re.search(r"前方\s*([\d\.]+)\s*m\s*先を\s*([\d\.]+)\s*km/h", text)
+    if m:
+        return 1.0, float(m.group(1)), float(m.group(2))
+    m = re.search(r"前方\s*([\d\.]+)\s*m\s*先.*停車中", text)
+    if m:
+        return 1.0, float(m.group(1)), 0.0
+    return 0.0, 5000.0, 0.0
+
+
+def extract_backward_info(text):
+    text = str(text)
+    if "後続列車なし" in text or text == "nan":
+        return 0.0, 5000.0, 0.0
+    m = re.search(r"後方\s*([\d\.]+)\s*m\s*後ろを\s*([\d\.]+)\s*km/h", text)
+    if m:
+        return 1.0, float(m.group(1)), float(m.group(2))
+    return 0.0, 5000.0, 0.0
+
+
+def _f(raw, key, default=0.0):
+    v = raw.get(key, default)
+    if v is None or v == "":
+        return default
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    return default if (isinstance(f, float) and f != f) else f    # NaN を既定値へ
+
+
+def _s(raw, key):
+    v = raw.get(key, "")
+    return "" if v is None else str(v)
+
+
+# =============================================================================
+# 標準運転曲線の加速区間（2026-10-13 v7。プロンプト・ルール報酬・矛盾の判定・世代の判定で共有）
+# =============================================================================
+# 巡航フェーズ（発車20秒後〜）に入っても、標準運転曲線は 区間0で21.701km・区間1で23.991km まで全力で加速している。
+# この区間を駅から全力で加速すると速度が v_std とぴったり一致し（差 ±0.000）、定速保持を想定した規則
+# （v_std を少し上回ったときの力行・下り勾配での力行）が丸めの符号で当たっていた（設計メモ §10.32）
+_STD_ACCEL_END = None
+
+
+def std_accel_end(section):
+    """標準運転曲線が区間の出発から最初に力行をやめる位置[km]（区間が無ければ −1）。"""
+    global _STD_ACCEL_END
+    if _STD_ACCEL_END is None:
+        import os
+        import pandas as pd
+        out = {}
+        for sec, st in enumerate(CFG.STATION_INDICES[:-1]):
+            d = pd.read_csv(os.path.join(CFG.STANDARD_CURVE_DIR, f"standard_curve_{st}.csv"))
+            a = d["action"].astype(int).tolist()
+            k = next(i for i in range(1, len(a)) if a[i] != a[1])
+            out[sec] = float(d["position"].iloc[k])
+        _STD_ACCEL_END = out
+    return _STD_ACCEL_END.get(int(section), -1.0)
+
+
+def in_std_accel(raw):
+    """走行中で、標準運転曲線がこの地点でまだ全力で加速しているか（区間の出発から加速が終わる位置まで）。"""
+    if _f(raw, "is_dwelling") >= 0.5 or _s(raw, "section") in ("", "nan", "None"):
+        return False
+    return _f(raw, "position") < std_accel_end(_f(raw, "section", -1))
+
+
+# =============================================================================
+# フェーズ・ノッチの語彙（プロンプト・CSV・NNで共有）
+# =============================================================================
+PHASES = [
+    "駅停車中（発車判断）",
+    "駅出発直後の加速フェーズ（20秒以内）",
+    "巡航フェーズ（駅間走行中）",
+    "制限速度区間に接近中（500m以内に制限区間在り）",
+    "次駅への減速フェーズ（駅手前400m以内）",
+    "駅停車完了（速度0km/h）",
+]
+NOTCH_CURRENT = ["惰行中", "力行（加速）中", "ブレーキ（減速）中"]
+NOTCH_PREV = ["惰行", "力行（加速）", "ブレーキ（減速）"]
+# 停車中はノッチを「発車 / 待機」と読み替える（3ノッチのうち惰行は禁止）
+DWELL_NOTCH = {"力行（加速）中": "発車", "ブレーキ（減速）中": "待機（停止保持）"}
+
+
+# =============================================================================
+# 状態特徴量の正準な並び順
+# =============================================================================
+# ※この順序を変えると学習済みモデルと不整合になる。追加は必ず末尾に行うこと。
+STATE_FEATURE_COLS = [
+    # 直前操作
+    "hold_coast", "hold_accel", "hold_decel", "prev_notch_duration",
+    # 速度
+    "speed_limit", "signal_speed", "current_speed",
+    "margin_speed", "margin_signal_speed",
+    "required_speed", "speed_margin_to_required",
+    "target_speed_no_stop", "speed_margin_to_target",
+    "signal_free_speed", "signal_free_exists", "speed_margin_to_signal_free",
+    "v_std", "v_std_deviation",
+    # 次駅まで
+    "dist_to_next_station", "time_to_next_station", "req_stop_dist",
+    "margin_stop_dist", "margin_stop_dist_clip",
+    "delta_stop_eff", "delta_stop_eff_clip", "dist_to_stop_limit",
+    "dist_to_station_clip", "dist_to_station_clip3",
+    # 勾配・惰行
+    "current_gradient", "coast_accel", "power_accel",
+    "coast_reachable", "coast_arrival_speed",
+    "next_limit_flag", "next_limit_dist", "next_limit_speed",
+    "next_gradient_flag", "next_gradient_dist", "next_gradient_val",
+    # 遅延・通算ダイヤ
+    "delay", "total_delay", "stations_remaining",
+    "total_remaining_distance", "total_remaining_time",
+    # 駅停車（発車判断）
+    "is_dwelling", "dwell_elapsed", "dwell_over_std",
+    "dwell_departable", "dwell_forced",
+    "time_to_stop_limit", "clear_minus_reach",
+    # 先行列車
+    "f_exist", "f_distance", "f_speed", "f_relative_speed",
+    "forward_clear_remaining_time", "forward_observed_delay", "forward_dwell_elapsed",
+    "forward_train_delay", "forward_departed_flag", "standard_headway",
+    # 後続列車（枠のみ・既定は後続なし）
+    "b_exist", "b_distance", "b_speed", "b_relative_speed",
+    "backward_train_delay", "backward_dwell_elapsed", "backward_departed",
+    "backward_time_to_ego",
+    # 列車間隔（時間）
+    "headway_forward", "headway_backward", "headway_deviation",
+    "headway_dev_abs", "spacing_active",
+    # 指令交信
+    "dispatch_active", "dispatch_station_ahead", "dispatch_is_next_station",
+    "dispatch_is_beyond_next", "dispatch_elapsed", "dispatch_expected_dwell",
+    "dispatch_hold_recommended", "dispatch_terminates",
+    # ノコギリ検出（2026-10-15: 7秒の窓の hunting_score は外し、末尾のルールの判定に置き換えた。計算は旧モデルのため残す）
+    # フェーズのone-hot
+    "phase_駅停車中（発車判断）",
+    "phase_駅出発直後の加速フェーズ（20秒以内）",
+    "phase_巡航フェーズ（駅間走行中）",
+    "phase_制限速度区間に接近中（500m以内に制限区間在り）",
+    "phase_次駅への減速フェーズ（駅手前400m以内）",
+    "phase_駅停車完了（速度0km/h）",
+    # 指令交信の種別one-hot（config_ymulti.DISPATCH_ORDER の並び）
+    "dispatch_none", "dispatch_sick", "dispatch_accident",
+    "dispatch_door", "dispatch_emergency", "dispatch_adjust",
+    # ノッチのone-hot
+    "current_notch_惰行中",
+    "current_notch_力行（加速）中",
+    "current_notch_ブレーキ（減速）中",
+    "prev_notch_惰行",
+    "prev_notch_力行（加速）",
+    "prev_notch_ブレーキ（減速）",
+    # 【2026-10-15】ルールで決まる値（設計メモ §10.34・§10.35）。報酬NNが規則の境目を生の特徴量から切れず、
+    # DQN に突かれていた（7秒の窓の hunting_score で駅手前の惰行が0.00・加速区間の終わりの先まで力行1.00）。
+    "sawtooth_cap_rule",      # プロンプトのノコギリ運転の上限（rule_reward_ymulti.sawtooth_cap。5秒・除外つき。1.0＝当たらない）
+    "in_std_accel",           # 標準運転曲線の加速区間か（1/0）
+    "accel_end_dist",         # 加速区間の終わりからの距離（km・±0.6でクリップして0.6で割る。負＝まだ加速区間）
+    # 【2026-10-20 v8】ダイヤの発車時刻（利用者の判断: 早着したら時刻表どおりに発車する）。停車中だけ値を持つ
+    "sched_dep_remaining",    # ダイヤの発車時刻までの残り（±120秒でクリップして120で割る。正＝発車時刻より前）
+    "before_sched_dep",       # ダイヤの発車時刻より前か（1/0。今発車すると早発）
+    "dwell_over_plan",        # 発車予定（標準停車の終わりとダイヤの発車時刻の遅い方）からの超過（120秒でクリップして120で割る）
+    # 【2026-10-23 v12】この操作のあとエピソードが失敗で終わるか（1/0）と失敗の種類（LLM が評価する。config_ymulti.FAIL_TYPES）
+    "fail_end",
+    *[v[0] for v in CFG.FAIL_TYPES.values()],
+    # 【2026-10-26 v13】値が確定の2つの規則の判定と目安の速度との差（rule_reward_ymulti）。範囲（先行が次駅に止まっている／発車して500m以内・
+    # 自列車が抑えられて遅い）と目安の速度は複数の値を組み合わせて決まり、生の特徴量から切りにくい（10/24 の報酬NNは健全性チェックの
+    # 這う規則の比較で不合格・先行の発車直後の這いを惰行1.00と覚えた。設計メモ §10.61・§10.62）
+    "crawl_rule",             # 先行の停車延長中に這う規則（overstay_crawl_case）が当たるか（1/0）
+    "crawl_top_gap",          # 這う目安の速度との差（km/h・±20でクリップして20で割る。当たらなければ0）
+    "reaccel_rule",           # 先行が停車を延ばしたあと発車した直後の再加速の規則（after_overstay_reaccel_case）が当たるか（1/0）
+    "reaccel_low_gap",        # 再加速の目安の速度の下限との差（同）
+    "reaccel_top_gap",        # 再加速の目安の速度の上限との差（同）
+    # 【2026-10-28 v14】次駅への減速フェーズの「減速しすぎ」が当たるか（rule_reward_ymulti.overslow_case）。範囲は フェーズ・駅までの距離・
+    # v_std との差・モード（駅間停車防止だけ除外）・値が確定の局面の除外を組み合わせて決まる。v13 の報酬NNは、後続がすぐ後ろにいるのに
+    # 駅手前を這う惰行（学習データの範囲の外）に0.89〜0.94を付けていた（設計メモ §10.63）
+    "overslow_rule",          # 減速しすぎ（力行0.40・惰行0.15・制動0.05）が当たるか（1/0）
+]
+STATE_DIM = len(STATE_FEATURE_COLS)
+# 旧世代のモデルが使っていた特徴量（マニフェストの並びで取り出すので、計算は残す）
+LEGACY_FEATURE_COLS = ["hunting_score"]
+ACCEL_END_CLIP_KM = 0.6
+RULE_GAP_KMH = 20.0           # 規則の目安の速度との差を割る値（2026-10-26 v13）
+
+
+def engineer_features(raw):
+    """生の状態辞書 raw → named特徴量辞書（STATE_FEATURE_COLS の各キーを含む）。"""
+    current_notch = _s(raw, "current_notch")
+    prev_notch = _s(raw, "prev_notch")
+    if prev_notch in ("なし（または停止）", ""):
+        prev_notch = "ブレーキ（減速）"
+    phase = _s(raw, "phase")
+
+    is_coast = 1.0 if current_notch == "惰行中" else 0.0
+    is_accel = 1.0 if current_notch == "力行（加速）中" else 0.0
+    is_decel = 1.0 if current_notch == "ブレーキ（減速）中" else 0.0
+
+    speed_limit = _f(raw, "speed_limit")
+    signal_speed = _f(raw, "signal_speed")
+    speed = _f(raw, "current_speed")
+    required_speed = _f(raw, "required_speed")
+    target_ns = _f(raw, "target_speed_no_stop", required_speed)
+    v_std = _f(raw, "v_std")
+    dist_next = _f(raw, "dist_to_next_station")
+    time_next = _f(raw, "time_to_next_station")
+    req_stop = _f(raw, "req_stop_dist")
+    holding_time = _f(raw, "holding_time")
+    prev_dur = _f(raw, "prev_notch_duration")
+
+    margin_stop_dist = dist_next - req_stop
+    is_hunting = (holding_time < 7.0) and (prev_dur < 7.0) and (current_notch != prev_notch)
+    hunting_score = max(0.0, 7.0 - holding_time) / 7.0 if is_hunting else 0.0
+
+    nl_flag, nl_dist, nl_speed = extract_limit_info(_s(raw, "next_limit_info"))
+    ng_flag, ng_dist, ng_val = extract_gradient_info(_s(raw, "next_gradient_info"))
+    f_exist, f_dist, f_speed = extract_forward_info(_s(raw, "forward_info"))
+    b_exist, b_dist, b_speed = extract_backward_info(_s(raw, "backward_info"))
+
+    # 指令交信（種別は文字列。未設定・不明は "none" として扱う）
+    dtype = _s(raw, "dispatch_type") or "none"
+    if dtype not in CFG.DISPATCH_TYPES:
+        dtype = "none"
+    dinfo = CFG.DISPATCH_TYPES[dtype]
+    ahead = _f(raw, "dispatch_station_ahead", -1.0)
+
+    dwell_elapsed = _f(raw, "dwell_elapsed")
+    is_dwelling = 1.0 if _f(raw, "is_dwelling") >= 0.5 else 0.0
+    dwell_min = _f(raw, "dwell_min", CFG.DWELL_MIN)
+    dwell_max = _f(raw, "dwell_max", CFG.DWELL_MAX)
+    clear_remaining = _f(raw, "forward_clear_remaining_time")
+    reach = _f(raw, "time_to_stop_limit")
+
+    # --- 現示回避速度（None＝どんな速度でも現示に当たる場合は「なし」） ---
+    sfs_raw = raw.get("signal_free_speed", None)
+    if sfs_raw is None or sfs_raw == "" or _s(raw, "signal_free_speed").lower() == "nan":
+        sfs_exists, sfs = 0.0, 0.0
+    else:
+        sfs_exists, sfs = 1.0, _f(raw, "signal_free_speed")
+
+    # --- 実効停止点（駅とCBTC停止限界の手前側）に対する停止余裕 ---
+    # 先行が次駅に在線している間は駅より手前に止まらなければならないため、
+    # 制動開始の判定は delta_stop ではなくこちらを見る。
+    dist_limit = _f(raw, "dist_to_stop_limit", dist_next)
+    delta_eff = _f(raw, "delta_stop_eff", min(dist_next, dist_limit) - req_stop)
+
+    # --- 列車間隔（時間）と標準からの乖離 ---
+    hf = _f(raw, "headway_forward", 600.0)
+    hb = _f(raw, "headway_backward", 600.0)
+    hdev = _f(raw, "headway_deviation")
+    spacing_on = 1.0 if (b_exist >= 0.5 and abs(hdev) >= CFG.SPACING_DEVIATION_S) else 0.0
+
+    return {
+        "hold_coast": min(holding_time, 30.0) * is_coast,
+        "hold_accel": min(holding_time, 30.0) * is_accel,
+        "hold_decel": min(holding_time, 30.0) * is_decel,
+        "prev_notch_duration": min(prev_dur, 30.0),
+
+        "speed_limit": speed_limit,
+        "signal_speed": signal_speed,
+        "current_speed": speed,
+        "margin_speed": speed_limit - speed,
+        "margin_signal_speed": signal_speed - speed,
+        "required_speed": required_speed,
+        "speed_margin_to_required": speed - required_speed,
+        "target_speed_no_stop": target_ns,
+        "speed_margin_to_target": speed - target_ns,
+        "signal_free_speed": sfs,
+        "signal_free_exists": sfs_exists,
+        # 「なし」の場合は 0 とする（＝どんな速度でも超過している扱い）
+        "speed_margin_to_signal_free": (speed - sfs) if sfs_exists >= 0.5 else 0.0,
+        "v_std": v_std,
+        "v_std_deviation": _f(raw, "v_std_deviation", speed - v_std),
+
+        "dist_to_next_station": min(dist_next, 2500.0),
+        "time_to_next_station": time_next,
+        "req_stop_dist": min(req_stop, 2500.0),
+        "margin_stop_dist": margin_stop_dist,
+        "margin_stop_dist_clip": min(max(margin_stop_dist, -30.0), 30.0),
+        "delta_stop_eff": min(max(delta_eff, -200.0), 2500.0),
+        "delta_stop_eff_clip": min(max(delta_eff, -30.0), 30.0),
+        "dist_to_stop_limit": min(max(dist_limit, -200.0), 2500.0),
+        "dist_to_station_clip": min(max(dist_next, -20.0), 20.0),
+        "dist_to_station_clip3": min(max(dist_next, -3.0), 3.0),
+
+        "current_gradient": _f(raw, "current_gradient"),
+        "coast_accel": _f(raw, "coast_accel"),
+        "power_accel": _f(raw, "power_accel"),
+        "coast_reachable": 1.0 if _f(raw, "coast_reachable") >= 0.5 else 0.0,
+        "coast_arrival_speed": _f(raw, "coast_arrival_speed"),
+        "next_limit_flag": nl_flag, "next_limit_dist": nl_dist, "next_limit_speed": nl_speed,
+        "next_gradient_flag": ng_flag, "next_gradient_dist": ng_dist, "next_gradient_val": ng_val,
+
+        "delay": _f(raw, "delay"),
+        "total_delay": _f(raw, "total_delay"),
+        "stations_remaining": _f(raw, "stations_remaining"),
+        "total_remaining_distance": min(_f(raw, "total_remaining_distance"), 4000.0),
+        "total_remaining_time": _f(raw, "total_remaining_time"),
+
+        "is_dwelling": is_dwelling,
+        "dwell_elapsed": min(dwell_elapsed, dwell_max),
+        # 標準停車を何秒超えたか（負にはしない）。ユーザー指定の減点カーブの主軸。
+        "dwell_over_std": max(0.0, dwell_elapsed - CFG.STD_DWELL),
+        # 発車できる状態か（最低停車時間を満たしたか）
+        "dwell_departable": 1.0 if (is_dwelling >= 0.5 and dwell_elapsed >= dwell_min) else 0.0,
+        # 強制発車の域か
+        "dwell_forced": 1.0 if (is_dwelling >= 0.5 and dwell_elapsed >= dwell_max) else 0.0,
+        # 今発車したとき、先行が塞ぐ停止限界に到達するまでの秒数
+        "time_to_stop_limit": reach,
+        # 「先行クリア残時間 − 停止限界到達時間」。正なら今発車すると機外停車する見込み。
+        # 発車判断の中核指標。
+        "clear_minus_reach": clear_remaining - reach,
+
+        "f_exist": f_exist,
+        "f_distance": min(f_dist, 2500.0),
+        "f_speed": f_speed,
+        "f_relative_speed": speed - f_speed,
+        "forward_clear_remaining_time": clear_remaining,
+        "forward_observed_delay": _f(raw, "forward_observed_delay"),
+        "forward_dwell_elapsed": _f(raw, "forward_dwell_elapsed"),
+        "forward_train_delay": _f(raw, "forward_train_delay"),
+        "forward_departed_flag": 1.0 if _s(raw, "forward_departed_next") == "発車済み" else 0.0,
+        "standard_headway": _f(raw, "standard_headway"),
+
+        "b_exist": b_exist,
+        "b_distance": min(b_dist, 2500.0),
+        "b_speed": b_speed,
+        "b_relative_speed": b_speed - speed,
+        "backward_train_delay": _f(raw, "backward_train_delay"),
+        "backward_dwell_elapsed": min(_f(raw, "backward_dwell_elapsed"), CFG.DWELL_MAX),
+        "backward_departed": 1.0 if _f(raw, "backward_departed") >= 0.5 else 0.0,
+        "backward_time_to_ego": min(_f(raw, "backward_time_to_ego", 600.0), 600.0),
+        "headway_forward": min(hf, 600.0),
+        "headway_backward": min(hb, 600.0),
+        "headway_deviation": max(-300.0, min(hdev, 300.0)),
+        "headway_dev_abs": min(abs(hdev), 300.0),
+        "spacing_active": spacing_on,
+
+        "dispatch_active": 0.0 if dtype == "none" else 1.0,
+        "dispatch_station_ahead": ahead,
+        # 当該駅が自列車の**次駅**か。発車判断の中核（次駅でないなら進んでよい）
+        "dispatch_is_next_station": 1.0 if (dtype != "none" and ahead == 1.0) else 0.0,
+        # 当該駅が2駅以上先か。例: 蚕桑の指令を羽前成田で受けた場合は白兎まで進んでよい
+        "dispatch_is_beyond_next": 1.0 if (dtype != "none" and ahead >= 2.0) else 0.0,
+        "dispatch_elapsed": min(_f(raw, "dispatch_elapsed"), 600.0),
+        "dispatch_expected_dwell": _f(raw, "dispatch_expected_dwell"),
+        "dispatch_hold_recommended": 1.0 if dinfo.get("hold_recommended") else 0.0,
+        "dispatch_terminates": 1.0 if dinfo.get("terminate_after_dwell") else 0.0,
+
+        "hunting_score": hunting_score,
+
+        "phase_駅停車中（発車判断）": 1.0 if phase == "駅停車中（発車判断）" else 0.0,
+        "phase_駅出発直後の加速フェーズ（20秒以内）": 1.0 if phase == "駅出発直後の加速フェーズ（20秒以内）" else 0.0,
+        "phase_巡航フェーズ（駅間走行中）": 1.0 if phase == "巡航フェーズ（駅間走行中）" else 0.0,
+        "phase_制限速度区間に接近中（500m以内に制限区間在り）": 1.0 if phase == "制限速度区間に接近中（500m以内に制限区間在り）" else 0.0,
+        "phase_次駅への減速フェーズ（駅手前400m以内）": 1.0 if phase == "次駅への減速フェーズ（駅手前400m以内）" else 0.0,
+        "phase_駅停車完了（速度0km/h）": 1.0 if phase == "駅停車完了（速度0km/h）" else 0.0,
+
+        "dispatch_none": 1.0 if dtype == "none" else 0.0,
+        "dispatch_sick": 1.0 if dtype == "sick" else 0.0,
+        "dispatch_accident": 1.0 if dtype == "accident" else 0.0,
+        "dispatch_door": 1.0 if dtype == "door" else 0.0,
+        "dispatch_emergency": 1.0 if dtype == "emergency" else 0.0,
+        "dispatch_adjust": 1.0 if dtype == "adjust" else 0.0,
+
+        "current_notch_惰行中": is_coast,
+        "current_notch_力行（加速）中": is_accel,
+        "current_notch_ブレーキ（減速）中": is_decel,
+        "prev_notch_惰行": 1.0 if prev_notch == "惰行" else 0.0,
+        "prev_notch_力行（加速）": 1.0 if prev_notch == "力行（加速）" else 0.0,
+        "prev_notch_ブレーキ（減速）": 1.0 if prev_notch == "ブレーキ（減速）" else 0.0,
+
+        **_rule_features(raw),
+        **_timetable_features(raw),
+        **_failure_features(raw),
+    }
+
+
+SCHED_DEP_CLIP_S = 120.0
+SCHED_DEP_TOL_S = 0.5           # 残りがこれ以下なら発車時刻になったとみなす（停車中の刻みは1秒）
+
+
+def sched_dep_remaining(raw):
+    """駅停車中、ダイヤの発車時刻までの残り[秒]。正なら発車時刻より前（今発車すると早発）。走行中は0。
+
+    2026-10-20 v8（利用者の判断: 早着したら時刻表どおりに発車する）。ダイヤの発車時刻は、標準運転時分と標準停車時間を
+    足し合わせた通算時刻（config_ymulti.scheduled_departure_times。白兎は210秒）。環境が記録した値（sched_dep_remaining）を使い、
+    記録の無い旧い行は「次駅の定時到着までの残り − その区間の標準運転時分」で求める（停車中の section は停車駅の番号）。
+    time_to_next_station は遅れると0で止まるので、大きく遅れた行では値が小さめに出るが、発車時刻を過ぎていることは変わらない。
+    """
+    if _f(raw, "is_dwelling") < 0.5:
+        return 0.0
+    v = raw.get("sched_dep_remaining")
+    if v not in (None, "") and not (isinstance(v, float) and v != v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            pass
+    sec = min(max(int(_f(raw, "section", 0)), 0), len(CFG.RUNNING_TIMES) - 1)
+    return _f(raw, "time_to_next_station") - CFG.RUNNING_TIMES[sec]
+
+
+def before_sched_dep(raw):
+    """ダイヤの発車時刻より前か（停車中だけ。今発車すると早発）。"""
+    return _f(raw, "is_dwelling") >= 0.5 and sched_dep_remaining(raw) > SCHED_DEP_TOL_S
+
+
+def dwell_over_plan(raw):
+    """発車予定（標準停車30秒の終わりとダイヤの発車時刻の遅い方）からの超過[秒]（停車中だけ）。
+
+    早着して発車時刻まで待った列車は、発車時刻を過ぎてからを超過として数える。遅れている列車は従来の
+    「標準停車からの超過」と同じ値になる。
+    """
+    if _f(raw, "is_dwelling") < 0.5:
+        return 0.0
+    return max(0.0, min(_f(raw, "dwell_elapsed") - CFG.STD_DWELL, -sched_dep_remaining(raw)))
+
+
+def failure_reason(raw):
+    """この行（1歩進めたあと）でエピソードが失敗で終わるなら、その理由（環境の fail_reason）。そうでなければ ""（2026-10-23 v12）。"""
+    v = _s(raw, "episode_result")
+    return v[len(CFG.FAIL_PREFIX):] if v.startswith(CFG.FAIL_PREFIX) else ""
+
+
+def failure_type(raw):
+    """失敗の種類（config_ymulti.FAIL_TYPES のキー。理由の先頭で照合する。例: 「タイムオーバー（停車中）」→「タイムオーバー」）。"""
+    why = failure_reason(raw)
+    if not why:
+        return ""
+    return next((k for k in CFG.FAIL_TYPES if why.startswith(k)), "")
+
+
+def _failure_features(raw):
+    """失敗で終わるかと失敗の種類のone-hot（2026-10-23 v12）。失敗でない行はすべて0。"""
+    kind = failure_type(raw)
+    out = {"fail_end": 1.0 if failure_reason(raw) else 0.0}
+    for k, (name, _desc) in CFG.FAIL_TYPES.items():
+        out[name] = 1.0 if kind == k else 0.0
+    return out
+
+
+def _timetable_features(raw):
+    """ダイヤの発車時刻の特徴量（2026-10-20 v8）。停車中だけ値を持つ（走行中は0）。"""
+    if _f(raw, "is_dwelling") < 0.5:
+        return {"sched_dep_remaining": 0.0, "before_sched_dep": 0.0, "dwell_over_plan": 0.0}
+    rem = sched_dep_remaining(raw)
+    return {"sched_dep_remaining": float(np.clip(rem, -SCHED_DEP_CLIP_S, SCHED_DEP_CLIP_S)) / SCHED_DEP_CLIP_S,
+            "before_sched_dep": 1.0 if before_sched_dep(raw) else 0.0,
+            "dwell_over_plan": min(dwell_over_plan(raw), SCHED_DEP_CLIP_S) / SCHED_DEP_CLIP_S}
+
+
+def _rule_features(raw):
+    """ルールで決まる値（2026-10-15）。報酬NNが規則の境目を生の特徴量から切れなかったため、判定そのものを入れる。
+
+    sawtooth_cap_rule … プロンプトのノコギリ運転の上限（rule_reward_ymulti.sawtooth_cap と同じ関数。5秒・合理的理由の除外つき）。
+                        以前の hunting_score は7秒の窓で、駅手前の停止位置の調整（制動⇔惰行）まで「ノコギリらしい」としていた。
+    in_std_accel / accel_end_dist … 標準運転曲線の加速区間か・加速区間の終わりからの距離。加速区間の力行0.9を
+                        終わりの先まで広げて覚え、DQN が制限速度近くまで力行して早着していた。
+    """
+    import rule_reward_ymulti as RR          # rule_reward_ymulti がこのモジュールを読み込むので、使うときに読み込む
+    running = _f(raw, "is_dwelling") < 0.5
+    cap = float(RR.sawtooth_cap(raw)) if running else 1.0
+    acc = 1.0 if (running and in_std_accel(raw)) else 0.0
+    dist = 0.0
+    if running and _s(raw, "section") not in ("", "nan", "None"):
+        end = std_accel_end(_f(raw, "section", -1))
+        if end > 0:
+            dist = float(np.clip(_f(raw, "position") - end, -ACCEL_END_CLIP_KM, ACCEL_END_CLIP_KM)) / ACCEL_END_CLIP_KM
+    out = {"sawtooth_cap_rule": cap, "in_std_accel": acc, "accel_end_dist": dist,
+           "crawl_rule": 0.0, "crawl_top_gap": 0.0, "reaccel_rule": 0.0, "reaccel_low_gap": 0.0, "reaccel_top_gap": 0.0,
+           "overslow_rule": 0.0}
+    if running:
+        speed = _f(raw, "current_speed")
+        crawl = RR.overstay_crawl_case(raw)
+        reac = RR.after_overstay_reaccel_case(raw)
+        if crawl is not None:
+            out["crawl_rule"] = 1.0
+            out["crawl_top_gap"] = float(np.clip((speed - RR.crawl_top_speed(raw)) / RULE_GAP_KMH, -1.0, 1.0))
+        if reac is not None:
+            low, top = RR.reaccel_band(raw)
+            out["reaccel_rule"] = 1.0
+            out["reaccel_low_gap"] = float(np.clip((speed - low) / RULE_GAP_KMH, -1.0, 1.0))
+            out["reaccel_top_gap"] = float(np.clip((speed - top) / RULE_GAP_KMH, -1.0, 1.0))
+        # 【2026-10-28 v14】減速しすぎが当たるか（モードは状態の mode 列か判定。這う・再加速の判定は上の結果を使う）
+        if RR.overslow_case(raw, crawl=crawl, reac=reac):
+            out["overslow_rule"] = 1.0
+    return out
+
+
+def state_vector(raw, cols=None):
+    """生の状態辞書 → 特徴量の1次元 np.array（float32）。推論用。
+
+    cols を渡すとその並びで取り出す（旧世代のモデルはマニフェストの並びで使う。既定は今の STATE_FEATURE_COLS）。
+    """
+    feats = engineer_features(raw)
+    return np.array([feats[c] for c in (cols or STATE_FEATURE_COLS)], dtype=np.float32)
+
+
+def build_state_matrix(df, cols=None):
+    """pandas DataFrame → (X[N, 列数], 列名)。学習用。cols を渡すとその並びで取り出す。"""
+    import pandas as pd
+    cols = list(cols or STATE_FEATURE_COLS)
+    feats = df.apply(lambda row: engineer_features(row.to_dict()), axis=1)
+    feat_df = pd.DataFrame(list(feats))
+    X = feat_df[cols].values.astype(np.float32)
+    return X, cols
+
+
+# =============================================================================
+# 運転モードの判定（ルール・プロンプトと実行時で完全一致させる）
+# =============================================================================
+# 遅延回復の判定閾値[km/h]（既存 direct_reward_predictor2 と同じ考え方）
+DELAY_RECOVERY_PIN_TOL = 0.5
+CBTC_MARGIN_FOR_RECOVERY = 5.0
+# 【2026-09-11 追加・設計メモ §10.14】遅延回復モードの発火条件を実遅延ベースに変える。
+# 旧条件 `speed_limit − required_speed ≦ 0.5`（＝required_speedが制限速度に飽和）は、
+# required_speed が「残り時間で残り距離を走り切る巡航速度」であるため
+# **駅に近づくと remaining_time が小さくなって構造的に必ず飽和する**。
+# 実測（run 20260911151610 cycle9900・先行も遅延も無いケース）で
+#   区間0: 481行中260行が delay_recovery（駅手前296mから発火・平均残距離52m）
+#   区間1: 173行中169行が delay_recovery（delay=0.0 の発車直後から発火）
+# となり、「力行の継続を高く評価」が駅の直前まで効いて**蚕桑を54km/hで通過**していた。
+DELAY_RECOVERY_MIN_DELAY = 10.0   # 実遅延がこれ以上のときだけ遅延回復とみなす[秒]
+# 駅間停車防止の判定: 機外停車回避の加速上限が定時必要速度より明確に低い＝先行が塞いでいる
+ANTI_MID_STOP_TOL = 1.0
+
+
+def decide_mode(raw):
+    """生の状態辞書 → 運転モード文字列（成立するモードのうち最優先の1つ）。
+
+    判定の本体は `active_modes()` にある。**プロンプトは重複を明示して
+    LLMに優先を判断させる**ため列挙が必要で、両者が別実装だと条件が食い違う
+    （実測で、先行までの距離が負の状態で列挙側は先行ありと見なすのに
+    こちらは見なさず、提示モードと mode 列が矛盾した）。
+    """
+    return active_modes(raw)[0][0]
+
+
+def active_modes(raw):
+    """成立している運転モードを**優先順に列挙する**。要素は (キー, 和文, 根拠の並び)。
+
+    **ルールで決定的に決める**。既存版はモードNNのargmaxを併用していたが、条件が成立し続ける
+    区間でも normal ↔ delay_recovery が反転する問題が実測されている
+    （`direct_reward_predictor2._infer_mode` のコメント参照）。本系統ではモードNNを持たず、
+    プロンプトに書くモード定義とこの関数を1対1で対応させる。
+
+    優先順位: 駅停車中 ＞ 駅間停車防止 ＞ 間隔調整 ＞ 遅延回復 ＞ 通常運転
+    """
+    if _f(raw, "is_dwelling") >= 0.5:
+        return [("hold_at_station", "駅停車中の発車判断", [])]
+
+    # 駅に停止した瞬間（停車完了フェーズ）は停止位置精度だけを見る局面であり、
+    # 先行列車や遅延の状況でモードを振り分ける意味がない。normal に固定する。
+    # （放置すると停止中で signal_speed が下がっている行が anti_mid_stop になり、
+    #   モードone-hotが学習を濁らせる）
+    if _s(raw, "phase") == "駅停車完了（速度0km/h）":
+        return [("normal", "通常運転（停止位置精度のみを見る）", [])]
+
+    required = _f(raw, "required_speed")
+    target_ns = _f(raw, "target_speed_no_stop", required)
+    clear_remaining = _f(raw, "forward_clear_remaining_time")
+    limit = _f(raw, "speed_limit")
+    signal = _f(raw, "signal_speed")
+
+    # 指令交信で「次駅に先行が長時間停車する」と分かっている場合も駅間停車防止。
+    #
+    # 【2026-09-29 修正】**先行クリア残時間が 0 の行を除外する**。
+    # 旧実装はクリア残時間を見ていなかったため、先行が既に次駅を発車していても
+    # 指令だけで発火していた。実測でこの経路単独の誤発火が 446 行あり、
+    # **先行までの距離は中央値 1,908m・信号現示は 70km/h（開通）**という、
+    # まったく塞がれていない状態だった（平均ラベルも 0.268 と不当に低い）。
+    # プロンプト自身も「先行クリア残時間が 0 なら指令が出ていても先行は既に
+    # 運転を再開している」と規定しており、この発火は規定に反する。
+    # なお信号現示の低下による発火（後段）はクリア残 0 でも先行までが中央値 113m と
+    # 物理的に近く正しいので、そちらには条件を足さない。
+    out = []
+    ev = []
+    dtype = _s(raw, "dispatch_type") or "none"
+    if (dtype in CFG.DISPATCH_TYPES and CFG.DISPATCH_TYPES[dtype]["hold_recommended"]
+            and _f(raw, "dispatch_station_ahead", -1.0) == 1.0
+            and clear_remaining > 0.0):
+        ev.append(f"指令「{_s(raw, 'dispatch_info')}」により先行が次駅に長時間停車する")
+
+    # 駅間停車防止: 先行が塞いでいて、機外停車を避けるには定時より遅く走る必要がある
+    if clear_remaining > 0.0 and target_ns < required - ANTI_MID_STOP_TOL:
+        ev.append(f"先行が次駅を発車するまで {clear_remaining:.0f} 秒あり、"
+                  f"定時どおり走ると追いつく")
+    # 先行に迫ってCBTC現示が大きく下がっている場合も駅間停車防止
+    f_exist, _f_dist, _f_speed = extract_forward_info(_s(raw, "forward_info"))
+    if f_exist >= 0.5 and limit > 0.0 and signal < limit - 10.0:
+        ev.append(f"先行に迫って信号現示が {signal:.0f} km/h まで下がっている")
+    if ev:
+        out.append(("anti_mid_stop", "駅間停車防止（機外停車を避けるため速度を抑える）", ev))
+
+    # 間隔調整: 後続列車がいて、前後の車間の偏りが標準状態から大きく外れている。
+    # 乖離は `headway_table_ymulti.HeadwayTable.deviation()` が算出済みの値をそのまま使う
+    # （位置によって標準の偏りが −134〜+20 秒と変わるため、生の差では判定できない）。
+    b_exist, _b_dist, _b_speed = extract_backward_info(_s(raw, "backward_info"))
+    dev = _f(raw, "headway_deviation")
+    if b_exist >= 0.5 and abs(dev) >= CFG.SPACING_DEVIATION_S:
+        hf, hb = _f(raw, "headway_forward"), _f(raw, "headway_backward")
+        if dev < 0:
+            why = (f"前後の車間の偏りが標準より {-dev:.0f} 秒**前詰まり**"
+                   f"（先行まで {hf:.0f} 秒／後続まで {hb:.0f} 秒）"
+                   f"。速度を落として後ろへ寄せる余地がある")
+        else:
+            why = (f"前後の車間の偏りが標準より {dev:.0f} 秒**後詰まり**"
+                   f"（先行まで {hf:.0f} 秒／後続まで {hb:.0f} 秒）"
+                   f"。遅れずに走って後続を詰まらせない必要がある")
+        out.append(("spacing", "間隔調整（前後の車間を均す）", [why]))
+
+    # 遅延回復: 実際に遅れていて、先行にも抑えられていない
+    #
+    # ① **次駅への減速フェーズでは遅延回復にしない**。減速局面に「定時のために飛ばす」余地は
+    #    無く、ここで力行を高評価にすると駅を通過する。停止位置の規則（delta_stop）だけで評価する。
+    # ② 判定は required_speed の飽和ではなく **total_delay（標準ダイヤからの実遅延）** で行う。
+    # ③ 【2026-10-13 v7・利用者の判断】遅延回復では標準運転曲線にこだわらず制限速度ぎりぎりまで使う。
+    #    以前は「v_std を10km/h以上上回っていない」も条件にしていたが、区間1（v_std 54.5km/h・制限70km/h）で
+    #    ぎりぎりまで出すと通常運転（速すぎで減点）へ切り替わってしまうので外した。回復の要否（今惰行しても
+    #    定刻に着けるか）は、このモードの評価の中で required_speed で判断する（rule_reward_ymulti.delay_recovery_case）
+    normal = [("normal", "通常運転（標準運転曲線 v_std への追従）", [])]
+    if _s(raw, "phase").startswith("次駅への減速"):
+        return out or normal
+    late = _f(raw, "total_delay") >= DELAY_RECOVERY_MIN_DELAY
+    below_std = True
+    cbtc_free = (signal >= limit - CBTC_MARGIN_FOR_RECOVERY) if limit > 0.0 else True
+
+    # 【2026-09-29】**乖離が負の間隔調整と遅延回復は併存させない**。
+    # 前が詰まって速度を落とす → 自列車が遅れる → その遅延が遅延回復を発火させる →
+    # 遅延回復が力行を要求する → 間隔調整と真逆、という**循環**になる。
+    # 実測（層化21行のLLM評価）で、乖離 −128〜−164秒・通算遅延90秒の3行で
+    # LLMが遅延回復を選び、**力行 0.6〜1.0 / 惰行 0.3** とノッチの順序が逆転した
+    # （間隔調整を選んだ6行では 惰行 0.9 / 力行 0.1〜0.2 で正しい）。
+    # この遅延は「前が詰まって進めなかった結果」であり、力行で取り戻せるものではない。
+    # 乖離が正（後ろが詰まっている）なら遅延回復と方向が一致するので併存させてよい。
+    if late and below_std and cbtc_free and dev < 0.0 and \
+            any(m[0] == "spacing" for m in out):
+        late = False
+
+    if late and below_std and cbtc_free:
+        out.append(("delay_recovery", "遅延回復（制限速度ぎりぎりまで使って遅れを取り戻す）",
+                    [f"通算 {_f(raw, 'total_delay'):.0f} 秒の遅延があり、"
+                     f"先行列車に速度を抑えられていない（信号現示 {signal:.0f} km/h）"]))
+    return out or normal
+
+
+if __name__ == "__main__":
+    print(f"状態特徴量: {STATE_DIM} 次元")
+    print(f"モードone-hot: {MODE_DIM} 次元（{MODE_CLASSES}）")
+    print(f"NN入力次元: {STATE_DIM + MODE_DIM}")
+    print(f"LLM評価用CSVの列: {len(RAW_COLS)} 列")
+    for i, c in enumerate(STATE_FEATURE_COLS):
+        print(f"  {i:3d} {c}")

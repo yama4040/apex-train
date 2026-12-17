@@ -1,0 +1,13 @@
+{
+  "name": "東西線 t31 の試し評価（7回目・先行の延びを観測した時点で加速していたら惰行・見込みで追いつかず駅まで遠ければ帯のまま・15状態45行）",
+  "line": "tozai",
+  "route": "tozai",
+  "in_dir": "評価用csv_Tozai_ymulti_7回目_試し",
+  "out_dir": "評価済ログ_Tozai_ymulti_7回目_試し",
+  "workers": 3,
+  "expect_prompt": "t31",
+  "cwd": "/home/haru1/apex-train",
+  "env": {},
+  "args": [],
+  "結果": "完了 45/45"
+}

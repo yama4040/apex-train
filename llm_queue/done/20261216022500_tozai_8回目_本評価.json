@@ -1,0 +1,14 @@
+{
+  "name": "東西線の評価用データ 8回目（t32）の本評価",
+  "line": "tozai",
+  "route": "tozai",
+  "in_dir": "評価用csv_Tozai_ymulti_8回目",
+  "out_dir": "評価済ログ_Tozai_ymulti_8回目",
+  "workers": 3,
+  "expect_prompt": "t32",
+  "script": "t32_staging/evaluate_csv_with_llm_ymulti.py",
+  "cwd": "/home/haru1/apex-train",
+  "env": {},
+  "args": [],
+  "結果": "完了 555/555"
+}

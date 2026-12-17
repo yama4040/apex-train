@@ -1,0 +1,13 @@
+{
+  "name": "山形 v28 試し評価（駅で間隔をそろえる）",
+  "line": "yamagata",
+  "route": "ext5",
+  "in_dir": "/home/haru1/apex-train/評価用csv_Yamagata_v28_試し",
+  "out_dir": "/home/haru1/apex-train/評価済ログ_Yamagata_v28_試し",
+  "workers": 3,
+  "expect_prompt": "v28",
+  "cwd": "/home/haru1/apex-train/v28_staging",
+  "env": {},
+  "args": [],
+  "結果": "完了 64/64"
+}

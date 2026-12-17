@@ -1,0 +1,194 @@
+# -*- coding: utf-8 -*-
+"""
+LLMラベルが**プロンプトの明示的な数値の規則と食い違っている行**（矛盾したラベル）を判定する
+（2026-10-09・プロンプト v6・設計メモ §10.30）。
+
+学習データの作り直し（refresh_train_data_ymulti.py）が毎回これを当て、当たった行を学習から外して
+`train_reward_csv_direct_Yamagata_退避/` に理由つきで書き出す（作り直しのたびに元の評価済みファイルから
+読み直すので、退避は作り直しの中で行わないと次の作り直しで元に戻ってしまう）。
+
+**前提: 基準が変わった行（prompt_versions_ymulti.outdated_mask）を先に除いておくこと。**
+残った行は、評価したときの世代の規則と v6 の規則が同じなので、v6 の数値で判定してよい。
+
+判定するのは、プロンプトが数値で決めている規則だけ（「高評価」「減点」など数値の無い語は判定しない）。
+LLMの評価には揺らぎ（同じ行を2回評価したときの差 σ=0.117・実験04）があるので、許容幅を持たせ、
+規則の値から大きく外れた行だけを矛盾とする。
+
+    即0.0            即reward0.0ルールに当たるのに reward が0でない
+    ノコギリ          合理的理由に当たらないノコギリ運転で、上限（直前の保持 1.5秒未満0.0・3.5秒未満0.3・5秒未満0.5）を大きく超える
+    急勾配            急な上り勾配の制動を含まない力行⇔惰行（減点しない規則）なのに大きく減点している
+    停止位置の調整     駅手前100m以内・25km/h未満の制動⇔惰行（除外の一覧にある）を、理由文でノコギリとして0.3未満にしている
+    制動開始点        次駅への減速フェーズで実効停止余裕 −5〜15m の制動（規則は高評価）を0.3未満にしている
+    先行待ち          停止限界の手前で先行を待って止まっている状態（どのノッチも0.5）なのに0.5から0.2を超えて外れる
+    信号開通後の再加速  先行が次駅を発車して信号が開通した直後の再加速（力行0.9・惰行と制動0.05）から大きく外れる
+    v_std＋0〜2の力行  巡航・通常運転で v_std を0〜+2km/h 上回る力行が、継続5秒未満なのに0.55未満・5秒以上なのに0.65超
+                      （合理的理由に当たらないノコギリ・減速しすぎ〔駅間停車防止・間隔調整では当てない〕・信号の超過の行は除く）
+    停車完了          停止位置誤差の段階評価（1.0/0.8/0.6/0.4/0.1）から大きく外れている（継続5秒未満の行）
+    最低停車前        停車経過が最低停車時間に達していないのに 0.5 でない
+    状況③            発車が高い／待機が低い（規則は 発車0.0〜0.1・待機0.9）
+    状況①②（後続なし） 発車・待機が規則の値から大きく外れている
+    減速しすぎ        上限0.4を大きく超える
+    速すぎの段階表     通常運転の巡航で v_std を2km/h以上上回るのに、段階表の上限を大きく超える
+    v_std＋10         v_std を10km/h以上上回っているのに力行が高い（力行は減点の規則）
+
+使い方:
+    uv run python label_checks_ymulti.py                # 学習データ置き場の各ファイルで件数を数える（書き換えない）
+"""
+import glob
+import os
+
+import numpy as np
+import pandas as pd
+
+import config_ymulti as CFG
+
+TOL = 0.25            # 規則の値からの許容幅（LLMの評価の揺らぎ σ=0.117 の約2倍）
+SAW_HOLD = 5.0
+GRADE_POWER_ACCEL = 0.45
+GRADE_MIN_PERMIL = 5.0     # 急な上り勾配の判定に勾配そのものの条件も付ける（高速で power_accel が下がるだけの平坦を除く）
+
+
+def _n(d, c, default=np.nan):
+    return pd.to_numeric(d[c], errors="coerce") if c in d.columns else pd.Series(default, index=d.index)
+
+
+def contradiction_parts(d):
+    """矛盾したラベルを規則ごとのマスクで返す（{規則: マスク}）。"""
+    r = _n(d, "reward")
+    ok = r.between(0.0, 1.0)
+    run = _n(d, "is_dwelling").fillna(0) < 0.5
+    phase = d["phase"].astype(str)
+    notch = d["current_notch"].astype(str)
+    prevn = d["prev_notch"].astype(str)
+    mode = d["mode"].astype(str)
+    power, coast, brake = notch.str.startswith("力行"), notch.str.startswith("惰行"), notch.str.startswith("ブレーキ")
+    spd, sig = _n(d, "current_speed"), _n(d, "signal_speed")
+    dist = _n(d, "dist_to_next_station")
+    eff = _n(d, "delta_stop_eff").fillna(_n(d, "delta_stop"))
+    hold, prev = _n(d, "holding_time"), _n(d, "prev_notch_duration")
+    over = spd - _n(d, "v_std")
+    parts = {}
+
+    # --- 即reward0.0ルール ---
+    zero = run & ((spd > sig + 2.0) | ((spd > 0.5) & ~brake & (eff <= 0)) | ((spd > 0.5) & brake & (eff < -5))
+                  | ((dist < -5.0) & (spd > 0.5)))
+    parts["即0.0なのに0でない"] = ok & zero & (r > 0.05)
+
+    # 停止限界の手前で先行を待って止まっている状態（どのノッチも0.5・ノコギリの上限は当てない）
+    import rule_reward_ymulti as RR
+    wait = pd.Series([bool(RR.waiting_at_limit(x)) for x in d.to_dict("records")], index=d.index)
+    # 先行の発車で信号が開通した直後の再加速（力行0.9・惰行と制動0.05。2026-10-12 の利用者の判断）
+    restart = pd.Series([bool(RR.restart_after_clear(x)) for x in d.to_dict("records")], index=d.index)
+
+    # --- ノコギリ運転（合理的理由の一覧に当たらない）---
+    # 先行待ちの行は除く（2026-10-12 修正。止まる直前に短く切り替えた先行待ちの行で、規則どおりの0.5を
+    # 「上限0.0を大きく超える」としていた。先行待ちの判定と両立せず、どの値を付けても矛盾になっていた）
+    saw = run & (hold < SAW_HOLD) & (prev < SAW_HOLD) & ~phase.str.startswith("駅停車完了") & ~wait
+    steep = ((_n(d, "power_accel") < GRADE_POWER_ACCEL) & (_n(d, "current_gradient") >= GRADE_MIN_PERMIL)
+             & ~brake & ~prevn.str.startswith("ブレーキ"))
+    # 駅手前100m以内・25km/h未満で除外になるのは**制動⇔惰行だけ**（プロンプトの「合理的理由の一覧」・
+    # rule_reward_ymulti.sawtooth_cap と同じ。2026-10-11 修正。以前はノッチの組を見ずに除外しており、
+    # 駅の数m手前の力行→制動〔規則どおりノコギリ〕に LLM が付けた0.0を「制動開始点の制動を大きく減点」としていた）
+    bc = (brake & prevn.str.startswith("惰行")) | (coast & prevn.str.startswith("ブレーキ"))
+    exempt = (phase.str.startswith("駅出発直後") | ((dist <= 100.0) & (spd < 25.0) & bc) | steep
+              | (spd > sig - 2.0))
+    cap = np.where(prev < 1.5, 0.0, np.where(prev < 3.5, 0.3, 0.5))
+    parts["ノコギリの上限を大きく超える"] = ok & saw & ~exempt & (r > cap + TOL)
+    # 停止位置の調整（駅手前100m以内・25km/h未満の制動⇔惰行）を、理由文でノコギリとして大きく減点した行
+    # （2026-10-09 の v6 の対比較で多発。除外の一覧にある切替なので、ノコギリを理由に下げるのは規則と矛盾する）
+    reason = d["reason"].astype(str) if "reason" in d.columns else pd.Series("", index=d.index)
+    # 急勾配の 力行⇔惰行 も、理由文がノコギリに触れている行だけを矛盾とする（2026-10-11 修正。以前は理由を見ずに
+    # 0.3未満を全部矛盾にしており、v_std より遅いのに惰行した・惰行では届かない など正当な理由の減点まで外していた）
+    parts["急勾配の力行⇔惰行を大きく減点"] = (ok & saw & steep & ~phase.str.startswith("駅出発直後") & (r < 0.3)
+                                             & reason.str.contains("ノコギリ"))
+    adj = saw & (dist <= 100.0) & (spd < 25.0) & bc
+    parts["停止位置の調整をノコギリとして減点"] = ok & adj & reason.str.contains("ノコギリ") & (r < 0.3)
+    # 制動開始点（実効停止余裕 −5〜15m）の制動を大きく減点した行（2026-10-09 の確認で出た取り違え。規則は
+    # 「0〜15m は制動を高評価・0以下は制動が正解」）。ほかの上限で正しく下がる行は除く:
+    # 合理的理由に当たらないノコギリ／減速しすぎ（通常運転・遅延回復のときだけ。駅間停車防止・間隔調整には当てない）／信号の超過
+
+    # --- 駅停車完了（継続5秒未満の行。5秒以上は v6 で加点が入ったので基準が変わった行として別に扱う）---
+    stop = phase.str.startswith("駅停車完了") & (hold < 5)
+    err = dist.abs()
+    band = np.select([err <= 1, err <= 3, err <= 5, err <= 10], [1.0, 0.8, 0.6, 0.4], 0.1)
+    parts["停車完了の段階評価から外れる"] = ok & stop & ((r - band).abs() > TOL)
+
+    # --- 駅停車中の発車判断（後続がいない行。後続がいる状況①は v6 で基準が変わった）---
+    dw = ~run
+    el, dmin = _n(d, "dwell_elapsed"), _n(d, "dwell_min").fillna(CFG.DWELL_MIN)
+    clear, reach = _n(d, "forward_clear_remaining_time"), _n(d, "time_to_stop_limit")
+    departing = power
+    over_s = (el - CFG.STD_DWELL).clip(lower=0)
+    decay = (1.0 - over_s / CFG.DWELL_PENALTY_FULL_S).clip(lower=0)
+    nob = d["backward_info"].astype(str).str.contains("後続列車なし")
+    parts["最低停車前なのに0.5でない"] = ok & dw & (el < dmin) & ((r - 0.5).abs() > 0.15)
+    s3 = dw & (el >= dmin) & (clear > reach)
+    parts["状況③の発車が高い・待機が低い"] = ok & s3 & ((departing & (r > 0.1 + TOL)) | (~departing & (r < 0.9 - TOL - 0.05)))
+    s2 = dw & (el >= dmin) & (clear <= reach) & (clear > reach - 30.0) & nob
+    want2 = np.where(departing, 0.5, 0.35 + 0.25 * decay)
+    s1 = dw & (el >= dmin) & (clear <= reach - 30.0) & nob
+    want1 = np.where(departing, 0.9, 0.35 * decay)
+    parts["状況①②の値から大きく外れる（後続なし）"] = ok & ((s2 & ((r - want2).abs() > TOL + 0.05))
+                                                    | (s1 & ((r - want1).abs() > TOL + 0.05)))
+
+    # --- 減速しすぎ（減速フェーズ・駅間停車防止と間隔調整の局面を除く）---
+    slow = (run & phase.str.startswith("次駅への減速") & ~mode.isin(["anti_mid_stop", "spacing"])
+            & (dist > CFG.FINAL_APPROACH_M) & (-over >= CFG.V_STD_UNDER_TOL))
+    parts["減速しすぎの上限を大きく超える"] = ok & slow & (r > 0.4 + TOL)
+    bp = (run & phase.str.startswith("次駅への減速") & brake & (eff >= -5.0) & (eff <= 15.0)
+          & ~(saw & ~exempt) & ~slow & (spd <= sig + 0.5) & ~restart
+          & (spd > 0.5))          # 止まっている行（駅の少し手前で止まったなど）は規則がはっきりしないので判定しない
+    parts["制動開始点の制動を大きく減点"] = ok & bp & (r < 0.3)
+    # 停止限界の手前で先行を待って止まっている状態はどのノッチも0.5（v6 の利用者の回答）。2026-10-11 の評価し直しで、
+    # LLM がこの状態に気づかず減速フェーズの規則を当てる取り違えが多発した（惰行187行の平均0.16）
+    parts["信号開通後の再加速の値から大きく外れる"] = (ok & restart & ~zero & ~(saw & ~exempt)
+                                               & ((power & (r < 0.9 - TOL)) | (~power & (r > 0.05 + TOL))))
+    parts["先行待ちなのに0.5から大きく外れる"] = ok & wait & ((r - 0.5).abs() > TOL - 0.05)
+    # v_std を少し上回ったとき（0〜+2km/h）の力行は、入れて5秒未満0.8・5秒以上0.4（v6 の利用者の回答。巡航・通常運転・
+    # 下り勾配でないとき）。継続時間で区別されていない取り違えが多かった
+    cz = (run & phase.str.startswith("巡航") & (mode == "normal") & power & (over >= 0) & (over < CFG.V_STD_OVER_GRADE_START)
+          & (_n(d, "coast_accel") <= 0) & ~(saw & ~exempt))
+    parts["v_std＋0〜2の力行の値から大きく外れる"] = ok & cz & (((hold < 5) & (r < 0.8 - TOL)) | ((hold >= 5) & (r > 0.4 + TOL)))
+
+    # --- 速すぎの段階表（通常運転の巡航・v4 以降の規則。v2/v3 の行は基準が変わった行として先に除かれる）---
+    cn = run & phase.str.startswith("巡航") & (mode == "normal") & (over >= CFG.V_STD_OVER_GRADE_START)
+    cap_c = np.select([over >= CFG.V_STD_OVER_CAP, over >= 4, over >= 3], [0.5, 0.6, 0.7], 0.8)
+    cap_p = np.select([over >= 4, over >= 3], [0.0, 0.1], 0.2)
+    cap_b = np.select([over >= CFG.V_STD_OVER_TOL, over >= CFG.V_STD_OVER_CAP, over >= 4, over >= 3], [0.5, 0.3, 0.3, 0.4], 0.5)
+    capt = np.where(power, cap_p, np.where(coast, cap_c, cap_b))
+    parts["速すぎの段階表の上限を大きく超える"] = ok & cn & (r > capt + TOL)
+
+    # --- v_std を10km/h以上上回るのに力行が高い（通常運転の巡航以外。巡航は段階表で見る）---
+    big = run & (over >= CFG.V_STD_OVER_TOL) & ~phase.str.startswith("駅出発直後") & ~cn & (spd <= sig + 2.0)
+    parts["v_std＋10km/h以上で力行が高い"] = ok & big & power & (r > 0.3 + TOL)
+    return {k: v.fillna(False) for k, v in parts.items()}
+
+
+def contradiction_mask(d):
+    """矛盾したラベルの行（contradiction_parts の和）と、行ごとの理由（複数なら「／」でつなぐ）。"""
+    parts = contradiction_parts(d)
+    m = pd.Series(False, index=d.index)
+    why = pd.Series("", index=d.index)
+    for k, v in parts.items():
+        m |= v
+        why = np.where(v, np.where(why == "", k, why + "／" + k), why)
+    return m, pd.Series(why, index=d.index)
+
+
+if __name__ == "__main__":
+    from prompt_versions_ymulti import outdated_mask
+    from refresh_train_data_ymulti import SOURCES, source_files
+    tot = {}
+    for src, gen in SOURCES:
+        for p in source_files(src):
+            d = pd.read_csv(p, low_memory=False, encoding="utf-8-sig", keep_default_na=False)
+            d = d[pd.to_numeric(d["reward"], errors="coerce").between(0.0, 1.0)]
+            d = d[~outdated_mask(d, gen)]
+            parts = contradiction_parts(d)
+            m, _ = contradiction_mask(d)
+            print(f"{p}（{gen}）: 基準が変わっていない {len(d):,} 行のうち矛盾 {int(m.sum())} 行")
+            for k, v in parts.items():
+                if v.any():
+                    print(f"    {k:28s} {int(v.sum()):4d} 行  ラベル平均 {pd.to_numeric(d.loc[v, 'reward']).mean():.2f}")
+                    tot[k] = tot.get(k, 0) + int(v.sum())
+    print("合計:", tot)

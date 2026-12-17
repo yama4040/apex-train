@@ -1,0 +1,13 @@
+{
+  "name": "東西線 t30 本評価（5回目・基準変更379・マルチ1,180・前の列車の調整228 ＝ 1,787行）",
+  "line": "tozai",
+  "route": "tozai",
+  "in_dir": "評価用csv_Tozai_ymulti_5回目",
+  "out_dir": "評価済ログ_Tozai_ymulti_5回目",
+  "workers": 3,
+  "expect_prompt": "t30",
+  "cwd": "/home/haru1/apex-train",
+  "env": {},
+  "args": [],
+  "結果": "残り 2 行が評価できないまま終わった（失敗行は評価済ログの失敗行の CSV）"
+}

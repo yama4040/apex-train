@@ -1,0 +1,344 @@
+{
+  "line": "東京メトロ東西線 B線（東陽町→日本橋）",
+  "notches": 3,
+  "atc_margin_kmh": 1.0,
+  "method": "best",
+  "station_indices": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "station_names": [
+    "東陽町",
+    "木場",
+    "門前仲町",
+    "茅場町",
+    "日本橋"
+  ],
+  "running_times": [
+    80.0,
+    85.0,
+    140.0,
+    60.0
+  ],
+  "running_times_station_csv": [
+    80.0,
+    85.0,
+    140.0,
+    60.0
+  ],
+  "std_dwell": [
+    60.0,
+    45.0,
+    45.0,
+    60.0,
+    50.0
+  ],
+  "scheduled_arrival": [
+    0.0,
+    80.0,
+    210.0,
+    395.0,
+    515.0
+  ],
+  "scheduled_departure": [
+    0.0,
+    125.0,
+    255.0,
+    455.0,
+    null
+  ],
+  "total_scheduled_time": 515.0,
+  "sections": [
+    {
+      "section": 0,
+      "departure_index": 0,
+      "from": "東陽町",
+      "coast_position": 0.09642971604839137,
+      "v_hold_first": 48.30510297025304,
+      "to": "木場",
+      "start_position": 0.0,
+      "end_position": 0.964500000000001,
+      "distance_m": 964.5,
+      "target_time": 80.0,
+      "min_time": 70.6,
+      "method": "dp",
+      "v_hold": 48.30510297025304,
+      "accel_end_m": 96.4,
+      "arrival_time": 79.97,
+      "stop_error_m": -0.001,
+      "v_max": 61.96,
+      "max_over_atc_kmh": -13.04,
+      "energy_kJ_per_t": 87.53,
+      "brake_kJ_per_t": 129.25,
+      "notch_changes": 2,
+      "short_phases": 0,
+      "sawtooth": 0,
+      "notch_seconds": {
+        "力行": 14.2,
+        "惰行": 44.1,
+        "制動": 21.7
+      },
+      "phases": [
+        {
+          "notch": "力行",
+          "seconds": 14.2,
+          "from_m": 0.0,
+          "to_m": 96.3,
+          "v_from": 0.0,
+          "v_to": 48.3
+        },
+        {
+          "notch": "惰行",
+          "seconds": 44.1,
+          "from_m": 96.4,
+          "to_m": 778.5,
+          "v_from": 48.3,
+          "v_to": 60.6
+        },
+        {
+          "notch": "制動",
+          "seconds": 21.7,
+          "from_m": 778.7,
+          "to_m": 964.5,
+          "v_from": 60.6,
+          "v_to": 1.7
+        }
+      ]
+    },
+    {
+      "section": 1,
+      "departure_index": 1,
+      "from": "木場",
+      "coast_position": 1.229251003785705,
+      "v_hold_first": 67.78799902592262,
+      "to": "門前仲町",
+      "start_position": 0.964500000000001,
+      "end_position": 2.022500000000001,
+      "distance_m": 1058.0,
+      "target_time": 85.0,
+      "min_time": 78.95,
+      "method": "dp",
+      "v_hold": 67.78799902592262,
+      "accel_end_m": 264.8,
+      "arrival_time": 85.0,
+      "stop_error_m": -0.003,
+      "v_max": 71.08,
+      "max_over_atc_kmh": -3.92,
+      "energy_kJ_per_t": 249.59,
+      "brake_kJ_per_t": 68.19,
+      "notch_changes": 4,
+      "short_phases": 0,
+      "sawtooth": 0,
+      "notch_seconds": {
+        "力行": 30.2,
+        "惰行": 39.1,
+        "制動": 15.7
+      },
+      "phases": [
+        {
+          "notch": "力行",
+          "seconds": 25.2,
+          "from_m": 0.0,
+          "to_m": 264.6,
+          "v_from": 0.0,
+          "v_to": 67.8
+        },
+        {
+          "notch": "惰行",
+          "seconds": 5.0,
+          "from_m": 264.8,
+          "to_m": 357.3,
+          "v_from": 67.8,
+          "v_to": 65.7
+        },
+        {
+          "notch": "力行",
+          "seconds": 5.0,
+          "from_m": 357.5,
+          "to_m": 453.1,
+          "v_from": 65.7,
+          "v_to": 71.1
+        },
+        {
+          "notch": "惰行",
+          "seconds": 34.1,
+          "from_m": 453.3,
+          "to_m": 959.9,
+          "v_from": 71.1,
+          "v_to": 44.0
+        },
+        {
+          "notch": "制動",
+          "seconds": 15.7,
+          "from_m": 960.0,
+          "to_m": 1058.0,
+          "v_from": 44.0,
+          "v_to": 1.3
+        }
+      ]
+    },
+    {
+      "section": 2,
+      "departure_index": 2,
+      "from": "門前仲町",
+      "coast_position": 2.169035303183967,
+      "v_hold_first": 52.99810491594379,
+      "to": "茅場町",
+      "start_position": 2.022500000000001,
+      "end_position": 3.824300000000001,
+      "distance_m": 1801.8,
+      "target_time": 140.0,
+      "min_time": 136.6,
+      "method": "dp",
+      "v_hold": 52.99810491594379,
+      "accel_end_m": 146.5,
+      "arrival_time": 139.96,
+      "stop_error_m": -0.0,
+      "v_max": 65.29,
+      "max_over_atc_kmh": -0.97,
+      "energy_kJ_per_t": 294.25,
+      "brake_kJ_per_t": 221.46,
+      "notch_changes": 8,
+      "short_phases": 0,
+      "sawtooth": 0,
+      "notch_seconds": {
+        "力行": 34.8,
+        "惰行": 73.6,
+        "制動": 31.6
+      },
+      "phases": [
+        {
+          "notch": "力行",
+          "seconds": 18.8,
+          "from_m": 0.0,
+          "to_m": 146.4,
+          "v_from": 0.0,
+          "v_to": 53.0
+        },
+        {
+          "notch": "惰行",
+          "seconds": 36.0,
+          "from_m": 146.5,
+          "to_m": 652.8,
+          "v_from": 53.0,
+          "v_to": 53.4
+        },
+        {
+          "notch": "制動",
+          "seconds": 5.0,
+          "from_m": 652.9,
+          "to_m": 721.8,
+          "v_from": 53.4,
+          "v_to": 46.1
+        },
+        {
+          "notch": "惰行",
+          "seconds": 7.0,
+          "from_m": 721.9,
+          "to_m": 817.1,
+          "v_from": 46.0,
+          "v_to": 48.5
+        },
+        {
+          "notch": "力行",
+          "seconds": 16.0,
+          "from_m": 817.2,
+          "to_m": 1069.4,
+          "v_from": 48.4,
+          "v_to": 63.3
+        },
+        {
+          "notch": "惰行",
+          "seconds": 17.4,
+          "from_m": 1069.5,
+          "to_m": 1356.8,
+          "v_from": 63.3,
+          "v_to": 65.3
+        },
+        {
+          "notch": "制動",
+          "seconds": 5.6,
+          "from_m": 1357.0,
+          "to_m": 1449.4,
+          "v_from": 65.3,
+          "v_to": 53.2
+        },
+        {
+          "notch": "惰行",
+          "seconds": 13.1,
+          "from_m": 1449.5,
+          "to_m": 1644.7,
+          "v_from": 53.2,
+          "v_to": 53.6
+        },
+        {
+          "notch": "制動",
+          "seconds": 21.0,
+          "from_m": 1644.8,
+          "to_m": 1801.8,
+          "v_from": 53.6,
+          "v_to": 0.9
+        }
+      ]
+    },
+    {
+      "section": 3,
+      "departure_index": 3,
+      "from": "茅場町",
+      "coast_position": 3.886481439766193,
+      "v_hold_first": 39.666914697923644,
+      "to": "日本橋",
+      "start_position": 3.824300000000001,
+      "end_position": 4.3553000000000015,
+      "distance_m": 531.0,
+      "target_time": 60.0,
+      "min_time": 54.1,
+      "method": "pattern",
+      "v_hold": 40.0,
+      "accel_end_m": 62.2,
+      "arrival_time": 59.94,
+      "stop_error_m": -0.001,
+      "v_max": 45.17,
+      "max_over_atc_kmh": -9.83,
+      "energy_kJ_per_t": 58.21,
+      "brake_kJ_per_t": 49.94,
+      "notch_changes": 2,
+      "short_phases": 0,
+      "sawtooth": 0,
+      "notch_seconds": {
+        "力行": 11.4,
+        "惰行": 34.8,
+        "制動": 13.7
+      },
+      "phases": [
+        {
+          "notch": "力行",
+          "seconds": 11.4,
+          "from_m": 0.0,
+          "to_m": 62.1,
+          "v_from": 0.0,
+          "v_to": 39.6
+        },
+        {
+          "notch": "惰行",
+          "seconds": 34.8,
+          "from_m": 62.2,
+          "to_m": 459.1,
+          "v_from": 39.7,
+          "v_to": 37.2
+        },
+        {
+          "notch": "制動",
+          "seconds": 13.7,
+          "from_m": 459.2,
+          "to_m": 531.0,
+          "v_from": 37.2,
+          "v_to": 0.8
+        }
+      ]
+    }
+  ]
+}
