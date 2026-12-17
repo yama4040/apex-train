@@ -7,3 +7,24 @@ __pycache__/
 dataset（0～1.0）/
 dataset（-1.0～1.0）/
 train_reward_csv_direct_copy/
+input/
+docs/
+# ==== 2026-12-18 追記（.claude/rules/git-data-policy.md）====
+# 評価用・評価済みのデータは膨大になるので上げない
+# （報酬NN の学習に使うデータ train_reward_csv_direct*/ は上げる）
+/評価用csv*/
+/評価済ログ*/
+# 評価用データの候補・特徴量の控え（評価用データを作る途中のもの）
+/coverage_*/
+/reward_feature_cache*/
+# 学習データ置き場の控え・退避（学習には使わない）
+/train_reward_csv_direct*_backup_*/
+/train_reward_csv_direct*_modebackup_*/
+/train_reward_csv_direct*_旧世代_*/
+/train_reward_csv_direct*_退避*/
+# DQN の学習結果（山形・5駅・東西線・マルチエージェント）
+/data_ymulti*/
+/data_ma_ymulti*/
+# 作業のスクリプトとログ・作業用の写し（大きくなるので上げない）
+/logs/
+/*_staging/
